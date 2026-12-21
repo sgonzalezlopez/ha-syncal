@@ -1,5 +1,5 @@
-# HA-SynCal
+# Sincronizador Partidos Hockey
 
-Repositorio de complementos para Home Assistant OS (Raspberry Pi 5 ARM64).
+Aplicación local para Home Assistant OS (Raspberry Pi 5 ARM64). Sincroniza todos los partidos de las competiciones FMP seleccionadas, incorpora las pistas publicadas en la agenda, actualiza Google Calendar y notifica cambios mediante Telegram.
 
-Añade https://github.com/sgonzalezlopez/ha-syncal en la tienda de complementos, instala FMP Scraper y configura la URL oficial del calendario. La versión 0.1.0 es únicamente un diagnóstico; no escribe en Google Calendar.
+Añade https://github.com/sgonzalezlopez/ha-syncal en la tienda de aplicaciones de Home Assistant, instala **Sincronizador Partidos Hockey**, abre su panel y sigue las instrucciones de configuración. No necesita Vercel ni un ordenador externo. Consulta [la documentación](fmp_scraper/DOCS.md).

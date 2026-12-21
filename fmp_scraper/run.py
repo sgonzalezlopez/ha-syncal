@@ -1,4 +1,4 @@
-"""HAOS local SynCal dashboard, single worker and optional scheduler."""
+"""HAOS local hockey match synchronizer, single worker and optional scheduler."""
 import json
 import os
 import pwd
@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 from probe import save_json, enrich_venues
-from calendar_sync import GoogleCalendar, plan, default_prefix, notice_partition
+from calendar_sync import GoogleCalendar, plan, default_prefix, notice_partition, confirmed_notice_updates, FIELD_LABELS, local_when
 
 DATA=Path('/data')
 PUBLIC=Path('/config')/'fmp-result.json'
@@ -24,7 +24,7 @@ DEFAULT={'schedule_enabled':False,'interval_minutes':360,'retries':2,'retry_minu
          'reminder_min':30,'pending_color':'6','notify_mode':'changes','targets':[]}
 LOCK=threading.RLock()
 CSRF=secrets.token_urlsafe(32)
-STATE={'running':False,'next_run':None,'current':None}
+STATE={'running':False,'next_run':None,'current':None,'recovery_warning':''}
 def now(): return datetime.now(timezone.utc).isoformat()
 def read(path,default):
     try: return json.loads(path.read_text())
@@ -89,27 +89,86 @@ def probe(run,arg,out,timeout,extra=()):
         raise RuntimeError(detail.get('error','Extracción incompleta'))
     return detail
 
+def notice_keys(run):
+    return {(d['fixture'],str(d['team_id']),tuple(sorted(d['reasons']))) for d in run.get('deferred',[])}
+
+def previous_sync():
+    return next((r for r in history() if r['kind']=='sync' and r['status'] in ('complete','partial')),{})
+
+def format_when(value,zone):
+    value=local_when(value,zone)
+    if not value: return ''
+    d=datetime.fromisoformat(value)
+    return d.strftime('%d/%m/%Y %H:%M') if len(value)>10 else d.strftime('%d/%m/%Y')+' (día completo)'
+
+def telegram_lines(run,settings,previous):
+    zone=settings['timezone']
+    lines=[f"FMP · {run['status']}",f"Ligas: {len(run['leagues'])} · partidos: {run['matches']} · seguidos: {run['followed']}",
+           f"Altas: {sum(x['action']=='create' for x in run['applied'])} · cambios: {sum(x['action']=='update' for x in run['applied'])}"]
+    if run['error']: lines.append('Error: '+run['error'])
+    for warning in run.get('venue_warnings',[]): lines.append('Pistas: '+warning)
+    if previous.get('venue_warnings') and not run.get('venue_warnings') and run['status'] in ('complete','partial'):
+        lines.append('Agenda de pistas: incidencias anteriores resueltas')
+    if run.get('deferred'):
+        lines.append(f"En revisión: {len(run['deferred'])} partido(s)")
+        for m in run['deferred']:
+            lines.append(m['title']+' · '+', '.join(m['reasons'])+' · '+m.get('calendar_status','sin modificar'))
+    resolved=notice_keys(previous)-notice_keys(run) if run['status'] in ('complete','partial') else set()
+    for old in previous.get('deferred',[]):
+        if (old['fixture'],str(old['team_id']),tuple(sorted(old['reasons']))) in resolved:
+            lines.append('Aviso ya no publicado: '+old['title'])
+    for op in run['applied']:
+        after=op['after']; before=op.get('before',{})
+        if op['action']=='create':
+            lines.append('Nuevo: '+after['title']+' · '+format_when(after['when'],zone)+(' · Pista: '+after['location'] if after.get('location') else ''))
+            continue
+        lines.append('Cambio: '+after['title']+' · '+format_when(after['when'],zone))
+        fields=op.get('fields',[])
+        for f in fields:
+            detail=next((d for d in op.get('details',[]) if d['field']==f),{})
+            label=detail.get('label',FIELD_LABELS.get(f,f))
+            if f=='summary': lines.append(label+': '+before.get('title','')+' → '+after['title'])
+            elif f=='location': lines.append('Pista: '+(before.get('location') or 'Sin ubicación')+' → '+(after.get('location') or 'Sin ubicación'))
+            elif f in ('start','end'):
+                lines.append(label+': '+format_when(detail.get('before') or '',zone)+' → '+format_when(detail.get('after') or '',zone))
+            else: lines.append(label+': actualizado')
+    return lines
+
+def telegram_chunks(lines,limit=3500):
+    chunks=[];current='';used=0
+    for line in lines:
+        if current:
+            if used+1>limit: chunks.append(current);current='';used=0
+            else: current+='\n';used+=1
+        for char in line:
+            size=2 if ord(char)>0xffff else 1
+            if used+size>limit:
+                chunks.append(current);current='';used=0
+            current+=char;used+=size
+    if current: chunks.append(current)
+    return chunks
+
+def should_notify(run,settings,previous):
+    if settings['notify_mode']=='off': return False
+    if settings['notify_mode']=='all': return True
+    if run['status']=='error': return True
+    if run['kind']!='sync': return False
+    return bool(run['applied'] or notice_keys(run)!=notice_keys(previous) or
+                set(run.get('venue_warnings',[]))!=set(previous.get('venue_warnings',[])))
+
 def telegram(run,settings):
-    if settings['notify_mode']=='off': return
-    if settings['notify_mode']=='changes' and run['status']!='error' and not run['applied'] and not run.get('deferred') and not run.get('venue_warnings'): return
+    previous=previous_sync()
+    if not should_notify(run,settings,previous): return
     secret=read(DATA/'telegram.json',{})
     if not secret.get('token') or not secret.get('chat_id'): return
     try:
         import requests
-        lines=[f"FMP · {run['status']}",f"Ligas: {len(run['leagues'])} · partidos: {run['matches']} · seguidos: {run['followed']}",
-               f"Altas: {sum(x['action']=='create' for x in run['applied'])} · cambios: {sum(x['action']=='update' for x in run['applied'])}"]
-        if run['error']: lines.append('Error: '+run['error'])
-        for warning in run.get('venue_warnings',[]): lines.append('Pistas: '+warning)
-        if run.get('deferred'):
-            lines.append(f"En revisión por avisos: {len(run['deferred'])} partido(s), sin modificar")
-            for m in run['deferred'][:5]: lines.append(m['title']+' · '+', '.join(m['reasons']))
-        for op in run['applied'][:15]:
-            lines.append(('Nuevo: ' if op['action']=='create' else 'Cambio: ')+op['after']['title']+' · '+op['after']['when']+(' · Pista: '+op['after']['location'] if op['after'].get('location') else ''))
-            if 'before' in op: lines.append('Antes: '+op['before']['title']+' · '+op['before']['when']+(' · Pista: '+op['before']['location'] if op['before'].get('location') else ''))
-        if len(run['applied'])>15: lines.append(f"… {len(run['applied'])-15} más; consulta el historial.")
-        r=requests.post('https://api.telegram.org/bot'+secret['token']+'/sendMessage',json={'chat_id':secret['chat_id'],'text':'\n'.join(lines)[:3900]},timeout=15)
-        if r.status_code!=200 or not r.json().get('ok'): raise RuntimeError('Telegram rechazó el envío')
-        trace(run,'Telegram enviado')
+        chunks=telegram_chunks(telegram_lines(run,settings,previous))
+        for i,chunk in enumerate(chunks,1):
+            prefix=f"FMP ({i}/{len(chunks)})\n" if len(chunks)>1 else ''
+            r=requests.post('https://api.telegram.org/bot'+secret['token']+'/sendMessage',json={'chat_id':secret['chat_id'],'text':prefix+chunk},timeout=15)
+            if r.status_code!=200 or not r.json().get('ok'): raise RuntimeError('Telegram rechazó el envío')
+        trace(run,f'Telegram enviado ({len(chunks)} mensaje(s))')
     except Exception: trace(run,'ERROR: no se pudo enviar Telegram (sin exponer credenciales)')
 
 def select_pairs(rows, selected, league_id):
@@ -189,9 +248,11 @@ def process(run,settings,kind,season):
             run['status']='extracted'; return
         trace(run,'Google Calendar: lectura y conciliación')
         google=GoogleCalendar(DATA/'google.json',settings['calendar_id'])
-        ops,warnings=plan(settings,pairs,google.read())
+        events=google.read()
+        ops,warnings=plan(settings,pairs,events)
         run['warnings']=warnings
         ops,deferred,annotated=notice_partition(ops,pairs,all_rows,run['notices'])
+        ops.extend(confirmed_notice_updates(settings,pairs,events,deferred,annotated))
         run['deferred']=deferred
         run['notices']=annotated
         for match in deferred:
@@ -205,7 +266,9 @@ def process(run,settings,kind,season):
         # No retry after any calendar write, including uncertain responses.
         trace(run,'Aplicando altas y modificaciones')
         for op in ops:
-            write_started=True
+            if not write_started:
+                write_private(DATA/'write-in-progress.json',{'run_id':run['id'],'started':now()})
+                write_started=True
             google.apply(op)
             run['applied'].append({k:v for k,v in op.items() if k not in ('body','etag','id')})
             trace(run,'Aplicado: '+op['after']['title'])
@@ -228,6 +291,7 @@ def process(run,settings,kind,season):
         with LOCK:
             try:
                 write_private(DATA/'history.json',[run]+history()[:99])
+                if write_started: (DATA/'write-in-progress.json').unlink(missing_ok=True)
             finally:
                 STATE.update(running=False,current=None)
                 schedule_next()
@@ -235,6 +299,34 @@ def process(run,settings,kind,season):
 def schedule_next():
     s=cfg()
     STATE['next_run']=time.time()+s['interval_minutes']*60 if s['schedule_enabled'] else None
+    write_private(DATA/'schedule.json',{'next_run':STATE['next_run'],'interval_minutes':s['interval_minutes']})
+
+def restore_schedule():
+    """Resume one due run, but never replay an interrupted write automatically."""
+    marker=read(DATA/'write-in-progress.json',{})
+    if marker:
+        finished=any(r['id']==marker.get('run_id') and r.get('finished') for r in history())
+        if not finished:
+            s=cfg();s.update(writes_enabled=False,schedule_enabled=False)
+            write_private(DATA/'settings.json',s)
+            STATE['recovery_warning']='Reinicio durante una escritura: programación y escrituras pausadas. Revisa Google Calendar y ejecuta una simulación.'
+            write_private(DATA/'recovery.json',{'warning':STATE['recovery_warning']})
+        (DATA/'write-in-progress.json').unlink(missing_ok=True)
+    STATE['recovery_warning']=read(DATA/'recovery.json',{}).get('warning','')
+    s=cfg(); saved=read(DATA/'schedule.json',{})
+    due=saved.get('next_run')
+    if s['schedule_enabled'] and saved.get('interval_minutes')==s['interval_minutes'] and isinstance(due,(int,float)) and due>0:
+        STATE['next_run']=max(time.time()+5,due)
+    else:
+        schedule_next()
+
+def health():
+    runs=[r for r in history() if r['kind']=='sync']
+    good=[r for r in runs if r['status'] in ('complete','partial')]
+    last=good[0].get('finished') if good else None
+    s=cfg()
+    stale=bool(s['schedule_enabled'] and (not last or (datetime.now(timezone.utc)-datetime.fromisoformat(last)).total_seconds()>2*s['interval_minutes']*60))
+    return {'last_success':last,'successful':len(good),'failed':sum(r['status']=='error' for r in runs),'stale':stale}
 
 def launch(kind='preview',season=''):
     with LOCK:
@@ -269,11 +361,13 @@ class Handler(BaseHTTPRequestHandler):
         path=urlparse(self.path).path
         if path in ('','/'):
             return self.send(200,Path('/app/panel.html').read_bytes(),'text/html; charset=utf-8')
+        if path=='/icon.png':
+            return self.send(200,Path('/app/icon.png').read_bytes(),'image/png')
         if path=='/api/state':
             with LOCK:
                 s=cfg()
                 return self.send(200,{'settings':s,'catalog':catalogue(),'history':history(),'state':STATE,
-                  'google_configured':(DATA/'google.json').exists(),'telegram_configured':(DATA/'telegram.json').exists(),'csrf':CSRF})
+                  'google_configured':(DATA/'google.json').exists(),'telegram_configured':(DATA/'telegram.json').exists(),'health':health(),'csrf':CSRF})
         self.send(404,{'error':'No encontrado'})
     def do_POST(self):
         if not self.allowed(): return self.send(403,{'error':'Solo Ingress'})
@@ -286,6 +380,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path=='/api/settings':
                     if STATE['running']: raise ValueError('Espera a que termine la ejecución')
                     s=validate(d);write_private(DATA/'settings.json',s);schedule_next()
+                    if d.get('writes_enabled') is True and STATE['recovery_warning']:
+                        STATE['recovery_warning']='';(DATA/'recovery.json').unlink(missing_ok=True)
                 elif path=='/api/secrets':
                     if STATE['running']: raise ValueError('Espera a que termine la ejecución')
                     if 'google' in d:
@@ -319,9 +415,9 @@ def main():
     # The unprivileged browser must traverse its own folders, not private credentials.
     (DATA/'diagnostics').mkdir(exist_ok=True,mode=0o755)
     (DATA/'diagnostics').chmod(0o755)
-    schedule_next()
+    restore_schedule()
     threading.Thread(target=scheduler,daemon=True).start()
-    print('[FMP] Panel local activo; programación desactivada por defecto',flush=True)
+    print('[FMP] Panel local activo; próxima ejecución: '+str(STATE['next_run']),flush=True)
     ThreadingHTTPServer(('0.0.0.0',8099),Handler).serve_forever()
 if __name__=='__main__': main()
 

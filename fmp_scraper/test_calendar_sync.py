@@ -38,6 +38,59 @@ class TestCalendar(unittest.TestCase):
         ops,w=plan(self.cfg,[(self.m,self.t)],[e])
         self.assertNotIn('location',ops[0]['body'])
         self.assertEqual(ops[0]['after']['location'],'PISTA EXISTENTE')
+    def test_equivalent_timezone_and_redundant_description(self):
+        from calendar_sync import patch_body
+        self.m['time']='15:30'
+        e=event_body(self.m,self.t,self.cfg);e.update(id='existing',etag='tag')
+        from datetime import datetime,timezone
+        for side in ('start','end'):
+            e[side]['dateTime']=datetime.fromisoformat(e[side]['dateTime']).astimezone(timezone.utc).isoformat().replace('+00:00','Z')
+        e['description']=e['description'].replace('\n','\r\n')+'  '
+        self.assertEqual(plan(self.cfg,[(self.m,self.t)],[e]),([],[]))
+        self.m['location']='PISTA'
+        ops,w=plan(self.cfg,[(self.m,self.t)],[e]);op=ops[0]
+        self.assertEqual(op['fields'],['location'])
+        self.assertEqual(patch_body(op),{'location':'PISTA'})
+        self.assertEqual(op['before']['when'],op['after']['when'])
+        self.assertEqual(op['details'][0]['after'],'PISTA')
+    def test_patch_changed_day_and_time(self):
+        from calendar_sync import patch_body
+        e=event_body(self.m,self.t,self.cfg);e.update(id='existing',etag='tag')
+        self.m['time']='15:30'
+        ops,w=plan(self.cfg,[(self.m,self.t)],[e])
+        patch=patch_body(ops[0])
+        self.assertIsNone(patch['start']['date'])
+        self.assertNotIn('extendedProperties',patch)
+        self.assertNotIn('location',patch)
+    def test_confirmed_notice_and_recovery(self):
+        from calendar_sync import notice_partition,confirmed_notice_updates,patch_body
+        self.m['idp']='123';self.m['time']='15:30'
+        pairs=[(self.m,self.t)]
+        e=event_body(self.m,self.t,self.cfg);e.update(id='existing',etag='tag',location='PISTA')
+        notice={'league_id':'42','group':'','round':1,'text':'SUSPENDIDO LLUVIA','official_match_id':'123'}
+        ops,w=plan(self.cfg,pairs,[e]);safe,held,annotated=notice_partition(ops,pairs,[self.m],[notice])
+        marked=confirmed_notice_updates(self.cfg,pairs,[e],held,annotated)
+        self.assertEqual(len(marked),1)
+        self.assertTrue(marked[0]['after']['title'].startswith('⚠️ SUSPENDIDO'))
+        patch=patch_body(marked[0])
+        self.assertEqual(set(patch),{'summary','description'})
+        next_event={**e,**patch}
+        self.assertEqual(confirmed_notice_updates(self.cfg,pairs,[next_event],held,annotated),[])
+        restored,w=plan(self.cfg,pairs,[next_event])
+        self.assertEqual(restored[0]['after']['title'],e['summary'])
+        self.assertEqual(restored[0]['after']['location'],'PISTA')
+    def test_unassociated_notice_does_not_mark(self):
+        from calendar_sync import notice_partition,confirmed_notice_updates
+        self.m['idp']='123'
+        e=event_body(self.m,self.t,self.cfg);e.update(id='existing',etag='tag')
+        pairs=[(self.m,self.t)]
+        safe,held,annotated=notice_partition([],pairs,[self.m],[{'league_id':'42','group':'','round':1,'text':'SUSPENDIDO LLUVIA'}])
+        self.assertEqual(confirmed_notice_updates(self.cfg,pairs,[e],held,annotated),[])
+    def test_result_change_label(self):
+        e=event_body(self.m,self.t,self.cfg);e.update(id='existing',etag='tag')
+        self.m.update(home_score=3,away_score=1)
+        ops,w=plan(self.cfg,[(self.m,self.t)],[e])
+        self.assertEqual(ops[0]['details'][0]['label'],'Resultado')
     def test_duplicate_blocked(self):
         e=event_body(self.m,self.t,self.cfg)
         ops,w=plan(self.cfg,[(self.m,self.t)],[dict(e,id='one'),dict(e,id='two')])

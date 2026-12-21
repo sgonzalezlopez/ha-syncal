@@ -91,9 +91,17 @@ def instant(side):
     value=side.get('dateTime')
     return ('time',datetime.fromisoformat(value.replace('Z','+00:00')).astimezone(timezone.utc).isoformat()) if value else ('',None)
 
+FIELD_LABELS={'summary':'Título / resultado','description':'Descripción','reminders':'Recordatorios',
+              'colorId':'Color','location':'Ubicación','start':'Fecha / hora','end':'Fin','identity':'Identificación FMP'}
+
+def description_norm(value):
+    return '\n'.join(line.rstrip() for line in (value or '').replace('\r\n','\n').replace('\r','\n').split('\n')).strip()
+
 def fields(before,after):
     changed=[]
     for f in ('summary','description','reminders','colorId'):
+        if f=='description' and description_norm(before.get(f))==description_norm(after.get(f)):
+            continue
         if (before.get(f) or None)!=(after.get(f) or None):
             changed.append(f)
     if after.get('location') and before.get('location')!=after['location']:
@@ -104,9 +112,52 @@ def fields(before,after):
         changed.append('identity')
     return changed
 
-def summary(e):
-    return {'title':e.get('summary',''),'when':e.get('start',{}).get('dateTime') or e.get('start',{}).get('date',''),
+def local_when(value, zone='Europe/Madrid'):
+    if not value or len(value)==10: return value or ''
+    dt=datetime.fromisoformat(value.replace('Z','+00:00'))
+    return dt.astimezone(ZoneInfo(zone)).isoformat() if dt.tzinfo else value
+
+def summary(e,zone='Europe/Madrid'):
+    return {'title':e.get('summary',''),'when':local_when(e.get('start',{}).get('dateTime') or e.get('start',{}).get('date',''),zone),
             'location':e.get('location','')}
+
+def field_changes(before,after,changed,zone):
+    details=[]
+    for f in changed:
+        if f=='identity':
+            details.append({'field':f,'label':FIELD_LABELS[f]})
+            continue
+        def value(e):
+            v=e.get(f)
+            if f in ('start','end'):
+                return local_when((v or {}).get('dateTime') or (v or {}).get('date'),zone)
+            if f=='description':
+                return (v or '')[:2000]
+            return v
+        label=FIELD_LABELS.get(f,f)
+        if f=='summary':
+            old,new=before.get('summary',''),after.get('summary','')
+            score=re.compile(r'(?<= )(?:(?:\d+)[–:]\d+|–)(?= )')
+            if NOTICE_TITLE.match(old) or NOTICE_TITLE.match(new): label='Estado / título'
+            elif score.sub('–',old)==score.sub('–',new) and score.findall(old)!=score.findall(new): label='Resultado'
+            else: label='Título / resultado'
+        details.append({'field':f,'label':label,'before':value(before),'after':value(after)})
+    return details
+
+def update_op(e,b,changed,source,zone):
+    return {'action':'update','id':e['id'],'etag':e['etag'],'fields':changed,'source':source,
+            'before':summary(e,zone),'after':summary({**e,**b},zone),'details':field_changes(e,b,changed,zone),'body':b}
+
+def patch_body(op):
+    # Send exactly the fields that were determined to have changed.
+    b=op['body']
+    keys={'extendedProperties' if f=='identity' else f for f in op['fields']}
+    patch=json.loads(json.dumps({k:b[k] for k in keys}))
+    for side in ('start','end'):
+        if side in patch:
+            if 'date' in patch[side]: patch[side].update(dateTime=None,timeZone=None)
+            else: patch[side]['date']=None
+    return patch
 
 def plan(cfg, target_pairs, events):
     wanted=[]
@@ -144,12 +195,12 @@ def plan(cfg, target_pairs, events):
             if changes:
                 if not e.get('etag'):
                     warnings.append('Evento sin versión: '+b['summary']);continue
-                ops.append({'action':'update','id':e['id'],'etag':e['etag'],'fields':changes,'source':source,'before':summary(e),'after':summary({**e,**b}),'body':b})
+                ops.append(update_op(e,b,changes,source,cfg['timezone']))
         else:
             if any(scope(e)==(str(m['league_id']),norm(t['name'])) and e['id'] not in claimed for e in events):
                 warnings.append('Evento antiguo sin reconciliar: '+b['summary']);continue
             b['id']=digest([cfg['calendar_id'],str(m['league_id']),norm(t['name']),key])
-            ops.append({'action':'create','id':b['id'],'source':source,'after':summary(b),'body':b})
+            ops.append({'action':'create','id':b['id'],'source':source,'after':summary(b,cfg['timezone']),'body':b})
     return ops,warnings
 
 def notice_partition(operations, pairs, all_rows, notices):
@@ -190,6 +241,53 @@ def notice_partition(operations, pairs, all_rows, notices):
     return eligible,deferred,annotated
 
 
+NOTICE_TITLE=re.compile(r'^⚠️ (?:SUSPENDIDO|APLAZADO|CANCELADO|AVISO FMP) · ')
+NOTICE_LINE='Aviso oficial FMP: '
+
+def confirmed_notice_updates(cfg,pairs,events,deferred,annotated):
+    """Only mark an existing event when the federation explicitly links the notice to one match ID."""
+    ops=[]
+    for item in deferred:
+        roster=[(m,t) for m,t in pairs if fixture(t['season_id'],m)==item['fixture'] and str(t['team_id'])==str(item['team_id'])]
+        if len(roster)!=1: continue
+        m,t=roster[0]
+        exact=[n for n in annotated if n['association']=='official_id' and n.get('official_match_id')==m.get('idp')
+               and str(n['league_id'])==str(m['league_id']) and n['group']==m['group'] and n['round']==m['round']]
+        if m.get('home_score') is not None or m.get('away_score') is not None:
+            item['calendar_status']='aviso y resultado contradictorios; sin modificar'
+            continue
+        if not exact:
+            item['calendar_status']='sin asociación oficial inequívoca'
+            continue
+        # A match may also be held by a round-scope notice. Do not assign those notices.
+        reasons=list(dict.fromkeys(n['text'] for n in exact))
+        candidates=[e for e in events if scope(e)==(str(m['league_id']),norm(t['name'])) and
+                    (private(e).get('fmpFixture')==item['fixture'] or
+                     (private(e).get('fmpIdp') or private(e).get('fmp_idp'))==m['idp'])]
+        if len(candidates)!=1 or not candidates[0].get('etag'):
+            item['calendar_status']='evento existente no verificable'
+            continue
+        e=candidates[0]
+        old_id=private(e).get('fmpIdp') or private(e).get('fmp_idp')
+        if old_id and old_id!=m['idp']:
+            item['calendar_status']='identidad contradictoria'
+            continue
+        n=norm(' '.join(reasons))
+        label='SUSPENDIDO' if 'SUSPEND' in n else 'APLAZADO' if 'APLAZ' in n or 'POSPUEST' in n or 'POSTPONED' in n else 'CANCELADO' if 'CANCEL' in n or 'ANUL' in n else 'AVISO FMP'
+        desc='\n'.join(line for line in (e.get('description') or '').splitlines() if not line.startswith(NOTICE_LINE))
+        b={'summary':'⚠️ '+label+' · '+NOTICE_TITLE.sub('',e.get('summary','')),
+           'description':(desc+'\n' if desc else '')+NOTICE_LINE+'; '.join(reasons)}
+        changed=[f for f in b if b[f]!=(e.get(f) or '')]
+        item['calendar_status']='aviso confirmado; solo se actualiza estado' if changed else 'aviso confirmado; ya reflejado'
+        if changed:
+            source={'league_id':str(m['league_id']),'group':m['group'],'round':m['round'],'home_id':m['home_id'],
+                    'away_id':m['away_id'],'team_id':t['team_id'],'fixture':item['fixture']}
+            op=update_op(e,b,changed,source,cfg['timezone'])
+            op['notice_status']=True
+            ops.append(op)
+    return ops
+
+
 class GoogleCalendar:
     def __init__(self, path, calendar_id):
         from google.oauth2.service_account import Credentials
@@ -214,10 +312,7 @@ class GoogleCalendar:
         if op['action']=='create':
             r=self.session.post(self.url,json=b,timeout=30)
         elif op['action']=='update':
-            b=json.loads(json.dumps(b))
-            for side in ('start','end'):
-                if 'date' in b[side]: b[side].update(dateTime=None,timeZone=None)
-                else: b[side]['date']=None
+            b=patch_body(op)
             r=self.session.patch(self.url+'/'+quote(op['id'],safe=''),json=b,headers={'If-Match':op['etag']},timeout=30)
         else:
             raise ValueError('Operación no permitida')
