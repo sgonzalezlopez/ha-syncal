@@ -19,7 +19,26 @@ try:
         raise RuntimeError('Posible protección de acceso; se detiene la ejecución.')
     tables = driver.find_elements(By.TAG_NAME, 'table')
     print('Título:', driver.title, '| Tablas:', len(tables))
-    if not tables:
-        raise RuntimeError('No se encontraron tablas; revisar manualmente.')
+    import json
+    from urllib.parse import urlparse
+    print('URL final:', driver.current_url)
+    links = []
+    for a in driver.find_elements(By.CSS_SELECTOR, 'a[href]'):
+        href = a.get_attribute('href')
+        label = a.text.strip()
+        if href and urlparse(href).hostname in ('fmp.es', 'www.fmp.es', 'hockeypatines.fmp.es', 'www.hockeypatines.fmp.es'):
+            item = {'text': label, 'url': href}
+            if item not in links:
+                links.append(item)
+    print('ENLACES:', json.dumps(links[:150], ensure_ascii=False))
+    for i, table in enumerate(tables):
+        rows = []
+        for row in table.find_elements(By.CSS_SELECTOR, 'tr'):
+            cells = [c.text.strip() for c in row.find_elements(By.XPATH, './th|./td')]
+            if cells:
+                rows.append(cells)
+        print('TABLA', i, 'filas:', len(rows))
+        print(json.dumps(rows, ensure_ascii=False))
+    print('Diagnóstico terminado; no se han enviado datos a SynCal.')
 finally:
     driver.quit()
