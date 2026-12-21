@@ -62,3 +62,36 @@ class TestCalendar(unittest.TestCase):
         self.assertIn('Jun: LOCAL',event_body(self.m,self.t,self.cfg)['summary'])
         self.t['prefix']=''
         self.assertNotIn('🏒',event_body(self.m,self.t,self.cfg)['summary'])
+
+
+    def test_notice_holds_only_affected_round(self):
+        from calendar_sync import notice_partition
+        another=dict(self.m,round=2,home_id='1',away_id='3',away='OTRO')
+        other_league=dict(self.m,league_id='99')
+        other_team=dict(self.t,league_id='99')
+        pairs=[(self.m,self.t),(another,self.t),(other_league,other_team)]
+        ops,w=plan(self.cfg,pairs,[])
+        notice={'league_id':'42','group':'','round':1,'text':'SUSPENDIDO LLUVIA'}
+        safe,held,annotated=notice_partition(ops,pairs,[self.m,another,other_league],[notice])
+        self.assertEqual(len(safe),2)
+        self.assertEqual(len(held),1)
+        self.assertEqual(held[0]['title'],'LOCAL – VISITANTE')
+        self.assertEqual(annotated[0]['association'],'round_scope')
+
+    def test_notice_id_confines_to_exact_fixture(self):
+        from calendar_sync import notice_partition
+        published=dict(self.m,idp='123')
+        other=dict(self.m,home_id='3',away_id='4',home='OTRO',away='EQUIPO',idp='124')
+        pairs=[(published,self.t)]
+        ops,w=plan(self.cfg,pairs,[])
+        notice={'league_id':'42','group':'','round':1,'text':'SUSPENDIDO LLUVIA','official_match_id':'124'}
+        safe,held,annotated=notice_partition(ops,pairs,[published,other],[notice])
+        self.assertEqual(len(safe),1)
+        self.assertEqual(held,[])
+        self.assertEqual(annotated[0]['association'],'official_id')
+        self.assertEqual(annotated[0]['candidates'][0]['home'],'OTRO')
+
+    def test_notice_unknown_scope_blocks(self):
+        from calendar_sync import notice_partition
+        with self.assertRaises(ValueError):
+            notice_partition([],[],[self.m],[{'league_id':'42','group':'','round':9,'text':'APLAZADO'}])
