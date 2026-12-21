@@ -1,7 +1,7 @@
 name: FMP Scraper
-version: '0.2.4'
+version: '0.3.0'
 slug: fmp_scraper
-description: Extracción de calendarios FMP en una ejecución
+description: SynCal local con calendario FMP, Google Calendar y Telegram
 arch:
   - aarch64
 startup: application
@@ -10,13 +10,9 @@ init: false
 map:
   - type: addon_config
     read_only: false
-options:
-  url: ''
-  additional_urls: []
-  teams: []
-schema:
-  url: str
-  additional_urls:
-    - str
-  teams:
-    - str
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:hockey-puck
+panel_title: SynCal
+options: {}
+schema: {}
