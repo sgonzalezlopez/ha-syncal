@@ -20,6 +20,24 @@ class TestCalendar(unittest.TestCase):
         ops,w=plan(self.cfg,[(self.m,self.t)],[e])
         self.assertEqual(w,[]);self.assertEqual(ops[0]['action'],'update')
         self.assertEqual(ops[0]['id'],'existing');self.assertIn('start',ops[0]['fields'])
+    def test_location_create_change_and_idempotence(self):
+        self.m['location']='PISTA MUNICIPAL'
+        ops,w=plan(self.cfg,[(self.m,self.t)],[])
+        self.assertEqual(ops[0]['body']['location'],'PISTA MUNICIPAL')
+        e=dict(ops[0]['body'],id='existing',etag='tag')
+        self.assertEqual(plan(self.cfg,[(self.m,self.t)],[e]),([],[]))
+        self.m['location']='OTRA PISTA'
+        ops,w=plan(self.cfg,[(self.m,self.t)],[e])
+        self.assertEqual(ops[0]['fields'],['location'])
+        self.assertEqual(ops[0]['before']['location'],'PISTA MUNICIPAL')
+        self.assertEqual(ops[0]['after']['location'],'OTRA PISTA')
+    def test_missing_location_preserved(self):
+        e=event_body(self.m,self.t,self.cfg);e.update(id='existing',etag='tag',location='PISTA EXISTENTE')
+        self.assertEqual(plan(self.cfg,[(self.m,self.t)],[e]),([],[]))
+        self.m['time']='15:30'
+        ops,w=plan(self.cfg,[(self.m,self.t)],[e])
+        self.assertNotIn('location',ops[0]['body'])
+        self.assertEqual(ops[0]['after']['location'],'PISTA EXISTENTE')
     def test_duplicate_blocked(self):
         e=event_body(self.m,self.t,self.cfg)
         ops,w=plan(self.cfg,[(self.m,self.t)],[dict(e,id='one'),dict(e,id='two')])
