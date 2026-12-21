@@ -76,11 +76,14 @@ def event_body(m,t,cfg):
         end={'dateTime':(dt+timedelta(minutes=cfg['duration_min'])).isoformat(),'timeZone':cfg['timezone']}
     desc='\n'.join(x for x in (m['group'],f"JORNADA {m['round']}",'Hora pendiente de confirmar.' if pending else '',
       f"https://www.hockeypatines.fmp.es/?liga={m['league_id']}&vista=calendar",'Evento sincronizado automáticamente desde FMP.') if x)
-    return {'summary':title,'description':desc,'start':start,'end':end,
+    body={'summary':title,'description':desc,'start':start,'end':end,
       'reminders':{'useDefault':False,'overrides':[{'method':'popup','minutes':cfg['reminder_min']}] if cfg['reminder_min'] else []},
       'colorId':cfg['pending_color'] if pending else None,
       'extendedProperties':{'private':{'fmpIdp':m['idp'],'fmpFixture':match_id,'fmpLiga':str(m['league_id']),
         'fmpEquipo':norm(t['name']),'fmpTeamId':str(t['team_id'])}}}
+    if m.get('location'):
+        body['location']=m['location']
+    return body
 
 def instant(side):
     if side.get('date'):
@@ -93,6 +96,8 @@ def fields(before,after):
     for f in ('summary','description','reminders','colorId'):
         if (before.get(f) or None)!=(after.get(f) or None):
             changed.append(f)
+    if after.get('location') and before.get('location')!=after['location']:
+        changed.append('location')
     for f in ('start','end'):
         if instant(before.get(f,{}))!=instant(after[f]): changed.append(f)
     if any(private(before).get(k,'')!=v for k,v in private(after).items()):
@@ -139,7 +144,7 @@ def plan(cfg, target_pairs, events):
             if changes:
                 if not e.get('etag'):
                     warnings.append('Evento sin versión: '+b['summary']);continue
-                ops.append({'action':'update','id':e['id'],'etag':e['etag'],'fields':changes,'source':source,'before':summary(e),'after':summary(b),'body':b})
+                ops.append({'action':'update','id':e['id'],'etag':e['etag'],'fields':changes,'source':source,'before':summary(e),'after':summary({**e,**b}),'body':b})
         else:
             if any(scope(e)==(str(m['league_id']),norm(t['name'])) and e['id'] not in claimed for e in events):
                 warnings.append('Evento antiguo sin reconciliar: '+b['summary']);continue
