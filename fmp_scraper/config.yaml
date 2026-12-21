@@ -1,5 +1,5 @@
 name: FMP Scraper
-version: '0.1.0'
+version: '0.2.0'
 slug: fmp_scraper
 description: Diagnóstico de acceso a calendarios FMP
 arch:
