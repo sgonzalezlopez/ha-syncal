@@ -1,4 +1,4 @@
-# SynCal local (FMP Scraper) 0.3.0
+# SynCal local (FMP Scraper) 0.3.1
 
 La aplicación funciona íntegramente en Home Assistant OS. Chromium se abre solo durante una extracción y se cierra al terminar; el panel permanece disponible por Ingress. No requiere Vercel, MongoDB, MQTT ni un ordenador externo.
 
@@ -28,3 +28,5 @@ La aplicación funciona íntegramente en Home Assistant OS. Chromium se abre sol
 Ingress acepta únicamente conexiones del proxy de Home Assistant y las mutaciones requieren un token CSRF. Configuración, historial y secretos no se publican en GitHub. La exportación de partidos se guarda en la carpeta de configuración de la app; no contiene credenciales.
 
 No se habilitan escrituras ni programación por defecto. Se requiere validación real en la Raspberry Pi del catálogo, tema, lectura de Calendar y Telegram antes de poner en producción. La versión anterior utilizaba nombres de equipo globales: selecciona nuevamente los equipos desde el catálogo oficial para evitar migraciones ambiguas.
+
+La carga del catálogo espera las opciones válidas del selector antes de leer la selección. Si el portal no selecciona ninguna, elige explícitamente la temporada publicada más reciente.
