@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 from probe import save_json
-from calendar_sync import GoogleCalendar, plan
+from calendar_sync import GoogleCalendar, plan, default_prefix
 
 DATA=Path('/data')
 PUBLIC=Path('/config')/'fmp-result.json'
@@ -30,7 +30,11 @@ def read(path,default):
     try: return json.loads(path.read_text())
     except FileNotFoundError: return default
 def cfg(): return {**DEFAULT,**read(DATA/'settings.json',{})}
-def catalogue(): return read(DATA/'catalog.json',{'seasons':[],'leagues':[]})
+def catalogue():
+    data=read(DATA/'catalog.json',{'seasons':[],'leagues':[]})
+    for league in data['leagues']:
+        league['default_prefix']=default_prefix(league['name'])
+    return data
 def history(): return read(DATA/'history.json',[])
 def write_private(path,value):
     save_json(path,value); path.chmod(0o600)
@@ -55,7 +59,7 @@ def validate(s):
         key=tuple(str(t.get(k,'')) for k in ('season_id','league_id','team_id'))
         if key not in known or key in seen: raise ValueError('Equipo no disponible en catálogo o repetido')
         seen.add(key); l,team=known[key]
-        prefix=t.get('prefix','🏒 ')
+        prefix=t.get('prefix',default_prefix(l['name']))
         if not isinstance(prefix,str) or len(prefix)>60: raise ValueError('Prefijo inválido')
         targets.append({'season_id':key[0],'season_label':l['season_label'],'league_id':key[1],
                         'team_id':key[2],'name':team['name'],'prefix':prefix})
@@ -297,3 +301,4 @@ def main():
     print('[FMP] Panel local activo; programación desactivada por defecto',flush=True)
     ThreadingHTTPServer(('0.0.0.0',8099),Handler).serve_forever()
 if __name__=='__main__': main()
+
