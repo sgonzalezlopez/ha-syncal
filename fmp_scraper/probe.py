@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 ROUND = re.compile(r'(?:ROUND|JORNADA)\s+(\d+)', re.I)
 DATE = re.compile(r'\d{2}/\d{2}/\d{4}')
 SCORE = re.compile(r'(\d+)\s*:\s*(\d+)')
+NOTICE = re.compile(r'(?:SUSPENDID[OA]|APLAZAD[OA]|CANCELAD[OA]|ANULAD[OA]|POSPUEST[OA]|POSTPONED|SUSPENDED|CANCELLED)(?:\s+.+)?', re.I)
 BLOCK = ('captcha', 'access denied', 'verify you are human', 'just a moment',
          '403 forbidden', 'verifica que eres humano')
 
@@ -21,10 +22,11 @@ def save_json(path, value):
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
     tmp.replace(path)
 
-def parse_calendar(tables, body, league_id):
+def parse_calendar(tables, body, league_id, notices=None):
     """Validate visible table rows against the full rendered text; never guess missing values."""
     lines = [normalize(line) for line in body.splitlines() if line.strip()]
     matches, groups = [], []
+    extracted_notices = []
     cursor = 0
     for table in tables:
         rows = [[normalize(c) for c in row] for row in table]
@@ -34,6 +36,7 @@ def parse_calendar(tables, body, league_id):
             raise ValueError('Tabla de calendario sin jornada inicial')
         visible = []
         pending = []
+        group_notices = []
         round_no = 0
         rounds = []
         for row in rows:
@@ -41,6 +44,14 @@ def parse_calendar(tables, body, league_id):
                 round_no = int(m[1])
                 rounds.append(round_no)
                 visible.append(row[0])
+                continue
+            if len(row) == 1 and round_no and NOTICE.fullmatch(row[0]):
+                visible.append(row[0])
+                # Keep the official notice independently, with its source position.
+                # Do not infer the affected fixture from adjacency alone.
+                group_notices.append({'league_id': league_id, 'round': round_no,
+                                      'text': row[0],
+                                      'after_match_in_group': len(pending)})
                 continue
             if len(row) != 12 or not round_no or not DATE.fullmatch(row[0]) or not row[4] or not row[6]:
                 raise ValueError(f'Fila de calendario desconocida: {row!r}')
@@ -71,6 +82,9 @@ def parse_calendar(tables, body, league_id):
             raise ValueError(f'Grupo desconocido o repetido: {group!r}')
         groups.append(group)
         cursor = idx+len(visible)
+        for notice in group_notices:
+            notice['group'] = group
+            extracted_notices.append(notice)
         for match in pending:
             match['group'] = group
             matches.append(match)
@@ -83,6 +97,8 @@ def parse_calendar(tables, body, league_id):
     identities = [(m['group'], m['round'], m['home'], m['away']) for m in matches]
     if len(identities) != len(set(identities)):
         raise ValueError('Partidos duplicados dentro de un grupo/jornada')
+    if notices is not None:
+        notices.extend(extracted_notices)
     return matches
 
 def browse(url, profile, out):
@@ -156,8 +172,11 @@ def browse(url, profile, out):
         report['raw']=snap
         if parse_qs(urlparse(driver.current_url).query).get('liga') != [league_id]:
             raise RuntimeError('La página final no corresponde a la liga solicitada')
-        matches=parse_calendar(snap['tables'],snap['text'],league_id)
-        report.update(status='complete', matches=matches)
+        notices=[]
+        matches=parse_calendar(snap['tables'],snap['text'],league_id,notices)
+        report.update(status='complete', matches=matches, notices=notices)
+        for notice in notices:
+            trace('AVISO '+json.dumps(notice,ensure_ascii=False))
         trace(f'Liga {league_id}: {len(matches)} filas, {sum(m["bye"] for m in matches)} descansos, '
               f'{len({m["group"] for m in matches})} grupos')
     except Exception as exc:
