@@ -1,6 +1,6 @@
-# Sincronizador Partidos Hockey 0.3.6
+# Sincronizador Partidos Hockey 0.3.8
 
-La aplicación funciona íntegramente en Home Assistant OS. Chromium se abre solo durante una extracción y se cierra al terminar; el panel permanece disponible por Ingress. No requiere Vercel, MongoDB, MQTT ni un ordenador externo.
+La aplicación funciona íntegramente en Home Assistant OS. Chromium se abre solo durante una extracción y se cierra al terminar; el panel permanece disponible por Ingress. No requiere Vercel, MongoDB ni un ordenador externo. MQTT es opcional, solo para publicar sensores nativos.
 
 ## Primer inicio
 
@@ -35,3 +35,9 @@ La carga del catálogo espera las opciones válidas del selector antes de leer l
 
 Al marcar un equipo, el prefijo se propone según su competición (por ejemplo, 🏒 Jun: o 🏒 2 Aut.:). Es editable y los prefijos guardados no se sobrescriben. El panel lista los equipos seguidos con liga y prefijo.
 
+
+## Supervisión y mantenimiento (0.3.8)
+
+- Cada minuto, independientemente de la programación, se comprueba la última sincronización real correcta (incluida una parcial con partidos aislados en revisión, sin error). Las simulaciones y el catálogo no reinician el contador. Si aún no hay ninguna correcta, se cuenta desde el primer arranque de esta versión. Tras 24 horas se envía un único aviso Telegram por periodo de inactividad; si falla, se reintenta cada 15 minutos. Respeta las notificaciones desactivadas y el ajuste específico de alerta. El estado se conserva tras reiniciar. Si la app está parada, no puede enviar avisos hasta que vuelva a arrancar.
+- Limpieza al iniciar y cada día sin una ejecución activa: elimina solo carpetas de diagnósticos reconocidas, anteriores al periodo de retención (30 días por defecto) o que excedan las 100 más recientes. Siempre conserva el diagnóstico más reciente. No toca historial, credenciales, configuración, catálogo ni calendario.
+- Con Mosquitto y la integración MQTT activos, se descubre automáticamente el dispositivo Hockey Sync, con sensores nativos de estado, última sincronización correcta, próxima, horas sin sincronizar, partidos seguidos, cambios, duración, resultado y limpieza, y sensores binarios de ejecución, programación y problema de inactividad. Los ID empiezan por hockey_sync_; disponibilidad MQTT con Last Will y caducidad de 180 segundos. No transmite credenciales ni datos de los partidos. La falta de MQTT no impide las sincronizaciones.

@@ -1,5 +1,5 @@
 name: Sincronizador Partidos Hockey
-version: '0.3.7'
+version: '0.3.8'
 slug: fmp_scraper
 description: Sincronización local de partidos FMP con Google Calendar y Telegram
 arch:
@@ -18,3 +18,5 @@ options: {}
 schema: {}
 
 
+services:
+  - mqtt:want

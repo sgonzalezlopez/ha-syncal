@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 from probe import save_json, enrich_venues
+from monitoring import NativeMQTT, watchdog_state, alert_due, clean_diagnostics, iso, STALE_SECONDS
 from calendar_sync import GoogleCalendar, plan, default_prefix, notice_partition, confirmed_notice_updates, FIELD_LABELS, local_when
 
 DATA=Path('/data')
@@ -21,9 +22,10 @@ PUBLIC=Path('/config')/'fmp-result.json'
 PLATFORM='https://www.hockeypatines.fmp.es/'
 DEFAULT={'schedule_enabled':False,'interval_minutes':360,'retries':2,'retry_minutes':15,
          'writes_enabled':False,'calendar_id':'','timezone':'Europe/Madrid','duration_min':90,
-         'reminder_min':30,'pending_color':'6','notify_mode':'changes','targets':[]}
+         'reminder_min':30,'pending_color':'6','notify_mode':'changes','stale_alert_enabled':True,'diagnostic_days':30,'targets':[]}
 LOCK=threading.RLock()
 CSRF=secrets.token_urlsafe(32)
+MQTT=NativeMQTT()
 STATE={'running':False,'next_run':None,'current':None,'recovery_warning':''}
 def now(): return datetime.now(timezone.utc).isoformat()
 def read(path,default):
@@ -45,9 +47,9 @@ def trace(run,msg):
         run['log'].append(line)
 def validate(s):
     out={**cfg(),**{k:v for k,v in s.items() if k in DEFAULT}}
-    for k,lo,hi in [('interval_minutes',60,10080),('retries',0,5),('retry_minutes',5,1440),('duration_min',15,360),('reminder_min',0,1440)]:
+    for k,lo,hi in [('interval_minutes',60,10080),('retries',0,5),('retry_minutes',5,1440),('duration_min',15,360),('reminder_min',0,1440),('diagnostic_days',1,365)]:
         if type(out[k]) is not int or not lo<=out[k]<=hi: raise ValueError(f'Valor inválido: {k}')
-    for k in ('schedule_enabled','writes_enabled'):
+    for k in ('schedule_enabled','writes_enabled','stale_alert_enabled'):
         if type(out[k]) is not bool: raise ValueError(f'Valor inválido: {k}')
     if not isinstance(out['calendar_id'],str) or len(out['calendar_id'])>300: raise ValueError('Calendario inválido')
     ZoneInfo(out['timezone'])
@@ -322,11 +324,69 @@ def restore_schedule():
 
 def health():
     runs=[r for r in history() if r['kind']=='sync']
-    good=[r for r in runs if r['status'] in ('complete','partial')]
-    last=good[0].get('finished') if good else None
-    s=cfg()
-    stale=bool(s['schedule_enabled'] and (not last or (datetime.now(timezone.utc)-datetime.fromisoformat(last)).total_seconds()>2*s['interval_minutes']*60))
-    return {'last_success':last,'successful':len(good),'failed':sum(r['status']=='error' for r in runs),'stale':stale}
+    good=[r for r in runs if r['status'] in ('complete','partial') and r.get('finished') and not r.get('error')]
+    last=good[0]['finished'] if good else None
+    saved=read(DATA/'watchdog.json',{})
+    monitor,age,last=watchdog_state(saved,last,time.time())
+    return {'last_success':iso(last),'successful':len(good),'failed':sum(r['status']=='error' for r in runs),
+            'stale':age>=STALE_SECONDS,'hours_without_sync':round(age/3600,2),
+            'alerted':monitor.get('alerted',False),'mqtt_connected':MQTT.connected,
+            'last_cleanup':monitor.get('last_cleanup'),'cleaned_files':monitor.get('cleaned_files')}
+
+def send_stale_alert(age):
+    secret=read(DATA/'telegram.json',{})
+    if not secret.get('token') or not secret.get('chat_id'): return False
+    try:
+        import requests
+        r=requests.post('https://api.telegram.org/bot'+secret['token']+'/sendMessage',
+            json={'chat_id':secret['chat_id'],'text':f'⚠️ Hockey Sync: llevan {age/3600:.1f} horas sin completarse una sincronización real. Revisa el estado en Home Assistant.'},timeout=15,allow_redirects=False)
+        return r.status_code==200 and bool(r.json().get('ok'))
+    except Exception: return False
+
+def monitoring_values(h,settings,runs):
+    last=next((r for r in runs if r['kind']=='sync' and r.get('finished')), {})
+    return {'status':'En ejecución' if STATE['running'] else 'Sin sincronizar' if h['stale'] else
+            'Error' if last.get('status')=='error' else 'En espera' if not h['last_success'] else 'Operativo',
+            'last_success':h['last_success'],'next_run':iso(STATE['next_run']),
+            'hours_since_success':h['hours_without_sync'],'followed_matches':last.get('followed'),
+            'applied_changes':len(last['applied']) if 'applied' in last else None,'duration':last.get('seconds'),
+            'last_result':{'complete':'Correcta','partial':'Parcial','error':'Error','preview':'Simulación','extracted':'Extracción'}.get(last.get('status')),
+            'running':STATE['running'],'stale':h['stale'],'schedule_enabled':settings['schedule_enabled'],
+            'last_cleanup':h['last_cleanup'],'cleaned_files':h['cleaned_files']}
+
+def maintenance_once():
+    current_time=time.time()
+    with LOCK:
+        settings=cfg(); runs=history()
+        last=next((r['finished'] for r in runs if r['kind']=='sync' and r['status'] in ('complete','partial') and r.get('finished') and not r.get('error')),None)
+        path=DATA/'watchdog.json'; previous=read(path,{})
+        monitor,age,_=watchdog_state(previous,last,current_time)
+        if not STATE['running'] and (not monitor.get('last_cleanup') or current_time-(datetime.fromisoformat(monitor['last_cleanup']).timestamp())>=86400):
+            try:
+                monitor['cleaned_files']=clean_diagnostics(DATA/'diagnostics',current_time,settings['diagnostic_days'])
+                monitor['last_cleanup']=iso(current_time)
+                print(f'[FMP] Limpieza de diagnósticos: {monitor["cleaned_files"]} carpetas eliminadas',flush=True)
+            except OSError as exc: print('[FMP] Limpieza pendiente: '+type(exc).__name__,flush=True)
+        notify=settings['stale_alert_enabled'] and settings['notify_mode']!='off' and alert_due(monitor,age,current_time)
+        if notify: monitor['last_attempt']=current_time
+        if monitor!=previous: write_private(path,monitor)
+    if notify:
+        sent=send_stale_alert(age)
+        print('[FMP] Alerta de 24 horas '+('enviada' if sent else 'pendiente de envío'),flush=True)
+        if sent:
+            with LOCK:
+                monitor['alerted']=True;write_private(path,monitor)
+    try: MQTT.start()
+    except Exception: pass  # Optional broker; never interrupt synchronization or disclose secrets.
+    with LOCK: values=monitoring_values(health(),cfg(),history())
+    MQTT.publish(values)
+
+def maintenance():
+    while True:
+        try: maintenance_once()
+        except Exception as exc:
+            print('[FMP] Error de mantenimiento: '+type(exc).__name__,flush=True)
+        time.sleep(60)
 
 def launch(kind='preview',season=''):
     with LOCK:
@@ -417,6 +477,7 @@ def main():
     (DATA/'diagnostics').chmod(0o755)
     restore_schedule()
     threading.Thread(target=scheduler,daemon=True).start()
+    threading.Thread(target=maintenance,daemon=True).start()
     print('[FMP] Panel local activo; próxima ejecución: '+str(STATE['next_run']),flush=True)
     ThreadingHTTPServer(('0.0.0.0',8099),Handler).serve_forever()
 if __name__=='__main__': main()
