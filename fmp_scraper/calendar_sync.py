@@ -11,6 +11,29 @@ def norm(s):
     return ' '.join(''.join(c for c in unicodedata.normalize('NFD',str(s or ''))
                             if unicodedata.category(c)!='Mn').split()).upper()
 
+def default_prefix(league_name):
+    """Short event prefix derived from the official competition, editable by the user."""
+    n=norm(league_name)
+    autonomous=re.search(r'(\d+)\s*[ªº]?\s*AUTONOMICA',n)
+    if autonomous:
+        category=autonomous[1]+' Aut.'+(' Fem.' if 'FEMENINA' in n else '')
+        return '🏒 '+category+': '
+    # More specific categories must precede substrings such as BENJAMIN.
+    categories=[('PREBENJAMIN','Preben.'),('BENJAMIN','Benj.'),('ALEVIN','Alev.'),
+                ('INFANTIL','Inf.'),('JUVENIL','Juv.'),('JUNIOR','Jun'),('MICRO','Micro')]
+    for official,short in categories:
+        if re.search(r'\b'+official+r'\b',n):
+            division=re.search(r'(\d+)\s*[ªº]?\s*DIVISION',n)
+            suffix=' '+division[1]+'ª' if division else (' XS' if ' XS' in n else '')
+            return '🏒 '+short+suffix+': '
+    age=re.search(r'SUB[- ]?(\d+)',n)
+    if age:
+        return '🏒 Sub-'+age[1]+(' Fem.' if 'FEMENIN' in n else '')+': '
+    # Keep an informative name for future competition types, without inventing a category.
+    label=' '.join(str(league_name or '').split())
+    return ('🏒 '+label[:50]+': ') if label else '🏒 '
+
+
 def digest(v):
     return hashlib.sha256(json.dumps(v,ensure_ascii=False,sort_keys=True,separators=(',',':'),default=str).encode()).hexdigest()
 
@@ -39,7 +62,8 @@ def event_body(m,t,cfg):
     match_id=fixture(t['season_id'],m)
     score=f"{m['home_score']}–{m['away_score']}" if m['home_score'] is not None and m['away_score'] is not None else '–'
     pending=not m.get('time') or m['time']=='00:00'
-    title=('¿? ' if pending else '')+t.get('prefix','🏒 ')+f"{m['home']} {score} {m['away']}"
+    prefix=t.get('prefix','🏒 ').strip()
+    title=('¿? ' if pending else '')+(prefix+' ' if prefix else '')+f"{m['home']} {score} {m['away']}"
     day=datetime.fromisoformat(m['date'])
     if abs((day.date()-datetime.now(zone).date()).days)>=399:
         raise ValueError('Partido fuera de la ventana segura de 400 días')
@@ -155,3 +179,4 @@ class GoogleCalendar:
         if r.status_code not in (200,201):
             raise RuntimeError(f'Google Calendar escritura HTTP {r.status_code}; revisar antes de reintentar')
         return r.json()['id']
+
