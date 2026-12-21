@@ -56,6 +56,23 @@ try:
         time.sleep(1)
     report.update(title=driver.title,url=driver.current_url)
     inspect()
+    if 'liga=' in sys.argv[1]:
+        candidates = driver.find_elements(By.XPATH, "//*[normalize-space(text())='FIXTURES AND RESULTS' or normalize-space(text())='Calendario y resultados']")
+        visible = [e for e in candidates if e.is_displayed()]
+        if not visible:
+            raise RuntimeError('No se encontró el menú de calendario.')
+        before = driver.find_element(By.TAG_NAME,'body').text
+        visible[0].click()
+        WebDriverWait(driver, 30).until(lambda d: d.find_element(By.TAG_NAME,'body').text != before)
+        time.sleep(3)
+        report['overview_pages'] = report['pages']
+        report['pages'] = []
+        inspect()
+        report['calendar_url'] = driver.current_url
+        report['calendar_controls'] = [
+            {'tag':e.tag_name,'text':e.text[:500],'id':e.get_attribute('id'),'class':e.get_attribute('class'),'title':e.get_attribute('title'),'options':[{'text':o.text,'value':o.get_attribute('value')} for o in e.find_elements(By.TAG_NAME,'option')]}
+            for e in driver.find_elements(By.CSS_SELECTOR,'select,button,[role=tab],[role=button]')[:150] if e.is_displayed()
+        ]
     report['status']='diagnostic_complete'
 except Exception as exc:
     report['error']=str(exc)
