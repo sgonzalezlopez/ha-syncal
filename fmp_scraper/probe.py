@@ -22,12 +22,13 @@ def save_json(path, value):
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
     tmp.replace(path)
 
-def parse_calendar(tables, body, league_id, notices=None):
+def parse_calendar(tables, body, league_id, notices=None, team_labels=()):
     """Validate visible table rows against the full rendered text; never guess missing values."""
     lines = [normalize(line) for line in body.splitlines() if line.strip()]
     matches, groups = [], []
     extracted_notices = []
     cursor = 0
+    team_labels = {normalize(x) for x in team_labels}
     for table in tables:
         rows = [[normalize(c) for c in row] for row in table]
         if not any(len(r) == 1 and ROUND.fullmatch(r[0]) for r in rows):
@@ -78,6 +79,9 @@ def parse_calendar(tables, body, league_id, notices=None):
             raise ValueError('La tabla no coincide con el texto visible del calendario')
         idx = locations[0]
         group = lines[idx-1]
+        # A team selector immediately before the first round is not a phase.
+        if group in team_labels:
+            group = ""
         if ROUND.fullmatch(group) or DATE.match(group) or group in groups:
             raise ValueError(f'Grupo desconocido o repetido: {group!r}')
         groups.append(group)
@@ -88,6 +92,8 @@ def parse_calendar(tables, body, league_id, notices=None):
         for match in pending:
             match['group'] = group
             matches.append(match)
+    if len(groups)>1 and "" in groups:
+        raise ValueError("Fase no verificable en calendario con varias tablas")
     if not groups:
         raise ValueError('No se encontraron tablas de calendario')
     # Detect any other visible round heading not included in the exported tables.
@@ -100,6 +106,123 @@ def parse_calendar(tables, body, league_id, notices=None):
     if notices is not None:
         notices.extend(extracted_notices)
     return matches
+
+def attach_ids(matches, snap):
+    members={}
+    reverse={}
+    for t in snap.get('teams',[]):
+        name=normalize(t.get('name') or '')
+        tid=t.get('id') or ''
+        if not name or not tid.isdigit():
+            continue
+        if name in members and members[name]!=tid or tid in reverse and reverse[tid]!=name:
+            raise ValueError('Catálogo de equipos ambiguo')
+        members[name]=tid
+        reverse[tid]=name
+    seen=set()
+    # Row metadata is used only if aligned by the exact published cell contents.
+    raw=[r for r in snap.get('row_ids',[]) if len(r['text'])==12]
+    for m in matches:
+        if m['bye']:
+            continue
+        m['home_id']=members.get(m['home'],'')
+        m['away_id']=members.get(m['away'],'')
+        if not m['home_id'] or not m['away_id'] or m['home_id']==m['away_id']:
+            raise ValueError('IDs oficiales de equipos ausentes o ambiguos: '+m['home']+' / '+m['away'])
+        date=datetime.fromisoformat(m['date']).strftime('%d/%m/%Y') if m['date'] else '00/00/0000'
+        r=[x for x in raw if x['text'][0]==date and normalize(x['text'][4])==m['home'] and normalize(x['text'][6])==m['away']]
+        if len(r)==1:
+            raw_ids={i for i in r[0]['ids'] if i and i.isdigit()}
+            if len(raw_ids)==1:
+                m['idp']=raw_ids.pop()
+                if m['idp'] in seen:
+                    raise ValueError('ID de partido duplicado')
+                seen.add(m['idp'])
+
+def discover(profile, out, season_id=''):
+    """Navigate the public catalogue; no private endpoint calls."""
+    from selenium import webdriver
+    from selenium.webdriver.chrome.service import Service
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import WebDriverWait, Select
+    driver=None
+    report={'status':'error','leagues':[]}
+    def trace(message):
+        print('[FMP] Catálogo: '+message,flush=True)
+    def visible(d, selector):
+        body=d.find_element(By.TAG_NAME,'body').text.lower()
+        if any(s in body for s in BLOCK):
+            raise RuntimeError('Posible bloqueo de acceso; detenido sin reintentar')
+        return [e for e in d.find_elements(By.CSS_SELECTOR,selector) if e.is_displayed()]
+    try:
+        options=webdriver.ChromeOptions()
+        options.binary_location='/usr/bin/chromium'
+        for a in ('--user-data-dir='+str(profile),'--lang=es-ES','--window-size=1280,900'):
+            options.add_argument(a)
+        driver=webdriver.Chrome(service=Service('/usr/bin/chromedriver'),options=options)
+        driver.set_page_load_timeout(60)
+        driver.get('https://www.hockeypatines.fmp.es/')
+        wait=WebDriverWait(driver,35)
+        selector='#sidgad-season-selector'
+        element=wait.until(lambda d: next(iter(visible(d,selector)),False))
+        select=Select(element)
+        report['seasons']=[{'id':o.get_attribute('value'),'label':o.text.strip()} for o in select.options
+                           if (o.get_attribute('value') or '').isdigit()]
+        if season_id:
+            select.select_by_value(season_id)
+        sid=select.first_selected_option.get_attribute('value')
+        label=select.first_selected_option.text.strip()
+        if not sid.isdigit() or not re.fullmatch(r'20\d{2}/20\d{2}',label):
+            raise ValueError('Temporada no verificable')
+        report['season']={'id':sid,'label':label}
+        css='#sidgad-contenedor-ligas .sidgad-liga-card'
+        def cards(d):
+            return [e for e in visible(d,css) if e.get_attribute('data-season-id')==sid]
+        found=wait.until(cards)
+        names=[e.find_element(By.CSS_SELECTOR,'.sidgad-liga-titulo').text.strip() for e in found]
+        if len(names)!=len(set(names)):
+            raise ValueError('Tarjetas de liga ambiguas')
+        for index,name in enumerate(names,1):
+            trace(f'{index}/{len(names)}: {name}')
+            current=wait.until(cards)
+            hits=[c for c in current if c.find_element(By.CSS_SELECTOR,'.sidgad-liga-titulo').text.strip()==name]
+            if len(hits)!=1:
+                raise ValueError('Tarjeta de liga no verificable')
+            hits[0].click()
+            def liga_loaded(d):
+                ids=parse_qs(urlparse(d.current_url).query).get('liga',[])
+                return ids[0] if len(ids)==1 and ids[0].isdigit() else False
+            lid=wait.until(liga_loaded)
+            team_css='.sidgad-team-selector-item'
+            buttons=wait.until(lambda d: visible(d,team_css))
+            time.sleep(2)
+            buttons=visible(driver,team_css)
+            teams=[]
+            for e in buttons:
+                tid=e.get_attribute('data-team-id') or ''
+                tn=e.get_attribute('data-team-name') or e.get_attribute('title') or ''
+                if tn.upper().startswith('DESCANSO'):
+                    continue
+                if not tid.isdigit() or not tn.strip():
+                    raise ValueError('Equipo sin ID oficial en catálogo')
+                teams.append({'id':tid,'name':tn.strip()})
+            if not teams or len({t['id'] for t in teams})!=len(teams):
+                raise ValueError('Equipos ausentes o repetidos')
+            if any(l['id']==lid for l in report['leagues']):
+                raise ValueError('Liga repetida')
+            report['leagues'].append({'id':lid,'name':name,'season_id':sid,'season_label':label,'teams':teams})
+            wait.until(lambda d:next(iter(visible(d,'#sidgad-liga-volver')),False)).click()
+            wait.until(cards)
+        report['status']='complete'
+    except Exception as exc:
+        report['error']=str(exc)[:1000]
+        trace(report['error'])
+    finally:
+        if driver:
+            driver.quit()
+        save_json(out,report)
+    return 0 if report['status']=='complete' else 1
+
 
 def browse(url, profile, out):
     from selenium import webdriver
@@ -127,6 +250,19 @@ def browse(url, profile, out):
               .map(r=>Array.from(r.cells).map(c=>c.getClientRects().length ? c.innerText.trim() : '')))}
         """)
         snap["text"] = body
+        snap["teams"] = driver.execute_script("""
+          return Array.from(document.querySelectorAll('.sidgad-team-selector-item'))
+          .filter(e=>e.getClientRects().length).map(e=>({id:e.getAttribute('data-team-id'),
+            name:e.getAttribute('data-team-name')||e.title, label:e.innerText.trim()}))
+        """)
+        snap["row_ids"] = driver.execute_script("""
+          return Array.from(document.querySelectorAll('tr.sidgad-calendario-partido'))
+          .filter(r=>r.getClientRects().length).map(r=>({
+            links:Array.from(r.querySelectorAll('a[href*="equipo="]')).map(a=>a.href),
+            ids:[r.getAttribute('data-match-id'),...Array.from(r.querySelectorAll('[data-match-id]')).map(e=>e.getAttribute('data-match-id'))],
+            text:Array.from(r.cells).map(c=>c.getClientRects().length?c.innerText.trim():'')
+          }))
+        """)
         return snap
     try:
         league_id = parse_qs(urlparse(url).query)['liga'][0]
@@ -173,7 +309,11 @@ def browse(url, profile, out):
         if parse_qs(urlparse(driver.current_url).query).get('liga') != [league_id]:
             raise RuntimeError('La página final no corresponde a la liga solicitada')
         notices=[]
-        matches=parse_calendar(snap['tables'],snap['text'],league_id,notices)
+        matches=parse_calendar(snap['tables'],snap['text'],league_id,notices,[t['label'] for t in snap['teams']])
+        attach_ids(matches,snap)
+        report['teams']=snap['teams']
+        season=re.search(r'\b20\d{2}/20\d{2}\b',snap['text'].split('ROUND',1)[0].split('JORNADA',1)[0])
+        report['season_label']=season.group(0) if season else ''
         report.update(status='complete', matches=matches, notices=notices)
         for notice in notices:
             trace('AVISO '+json.dumps(notice,ensure_ascii=False))
@@ -196,4 +336,4 @@ def browse(url, profile, out):
     return 0 if report['status']=='complete' else 1
 
 if __name__=='__main__':
-    sys.exit(browse(sys.argv[1],Path(sys.argv[2]),Path(sys.argv[3])))
+    sys.exit(discover(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4] if len(sys.argv)>4 else '') if sys.argv[1]=='catalog' else browse(sys.argv[1],Path(sys.argv[2]),Path(sys.argv[3])))
