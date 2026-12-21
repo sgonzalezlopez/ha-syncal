@@ -1,4 +1,4 @@
-# SynCal local (FMP Scraper) 0.3.3
+# SynCal local (FMP Scraper) 0.3.4
 
 La aplicación funciona íntegramente en Home Assistant OS. Chromium se abre solo durante una extracción y se cierra al terminar; el panel permanece disponible por Ingress. No requiere Vercel, MongoDB, MQTT ni un ordenador externo.
 
@@ -15,6 +15,7 @@ La aplicación funciona íntegramente en Home Assistant OS. Chromium se abre sol
 ## Funciones
 
 - Catálogo público navegable por temporada, competición y equipo con identificadores oficiales.
+- La agenda oficial de competiciones complementa el calendario completo con las pistas de próximos encuentros. Se exige correspondencia única de liga, equipos local/visitante, fecha, fase (si consta) y hora; no modifica fechas, resultados ni elimina ubicaciones cuando falte información. Se conserva el calendario principal si falla la agenda y se registra la incidencia. La pista se envía al campo ubicación de Google Calendar y aparece en historial y Telegram.
 - Calendario: resultados, eventos de día completo si falta hora, duración, aviso previo y color de pendiente.
 - Conciliación con marcas FMP existentes y clave de encuentro compatible con el sincronizador anterior. Los duplicados y las correspondencias dudosas bloquean escrituras. No se toca la ubicación si no está publicada.
 - Avisos independientes de suspensión/aplazamiento: se conservan en historial y, si el DOM publica un ID oficial de partido asociado al aviso y coincide de forma inequívoca, solo ese encuentro queda en revisión. Si no, se protegen los partidos seguidos de su liga, fase y jornada. Las demás altas y modificaciones seguras pueden aplicarse; los conflictos de identidad siguen bloqueando todo el plan. El historial y Telegram indican los partidos retenidos. La simulación sigue disponible.
