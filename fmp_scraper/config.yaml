@@ -1,0 +1,15 @@
+name: FMP Scraper
+version: '0.1.0'
+slug: fmp_scraper
+description: Diagnóstico de acceso a calendarios FMP
+arch:
+  - aarch64
+startup: application
+boot: manual
+init: false
+options:
+  url: ''
+  interval_minutes: 360
+schema:
+  url: str
+  interval_minutes: int(60,1440)
