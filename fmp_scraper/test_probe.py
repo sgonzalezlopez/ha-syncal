@@ -18,6 +18,20 @@ class CalendarTest(unittest.TestCase):
         self.assertIsNone(rows[2]['away_score'])
         self.assertEqual(rows[2]['idp'],'')
 
+    def test_suspension_notice(self):
+        self.table.insert(2,['SUSPENDIDO LLUVIA'])
+        body=self.body.replace('VISITANTE 6:3','VISITANTE 6:3\nSUSPENDIDO LLUVIA')
+        notices=[]
+        rows=parse_calendar([self.table],body,'42',notices)
+        self.assertEqual(len(rows),3)
+        self.assertEqual(notices,[{'league_id':'42','round':1,'text':'SUSPENDIDO LLUVIA',
+                                   'after_match_in_group':1,'group':'GRUPO A'}])
+
+    def test_unknown_row(self):
+        self.table.insert(2,['FILA DESCONOCIDA'])
+        with self.assertRaises(ValueError):
+            parse_calendar([self.table],self.body,'42')
+
     def test_missing_table(self):
         with self.assertRaises(ValueError):
             parse_calendar([self.table],self.body+'\nROUND 4','42')
