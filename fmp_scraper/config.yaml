@@ -1,5 +1,5 @@
 name: FMP Scraper
-version: '0.2.0'
+version: '0.2.1'
 slug: fmp_scraper
 description: Diagnóstico de acceso a calendarios FMP
 arch:
@@ -13,3 +13,7 @@ options:
 schema:
   url: str
   interval_minutes: int(60,1440)
+
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:hockey-puck
