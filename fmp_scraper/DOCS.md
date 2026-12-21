@@ -1,3 +1,3 @@
-# FMP Scraper 0.1.0
+# FMP Scraper 0.2.0
 
-Prototipo ARM64 de diagnóstico. Configura la URL HTTPS oficial de un calendario FMP y arranca manualmente. Consulta los registros. No sincroniza ni modifica calendarios. Si hay bloqueo o no se encuentran tablas, se detiene. No resuelve CAPTCHA ni modifica mecanismos de protección. La presencia de tablas no demuestra que la extracción sea completa. No se ha probado todavía en HAOS.
+Configura una URL HTTPS oficial FMP y arranca manualmente. Los registros muestran URL final, enlaces del portal y filas de tablas. Es un diagnóstico de estructura, no un extractor validado de partidos. Si se detecta bloqueo se detiene. No modifica Google Calendar ni envía datos a SynCal. Revisa los registros antes de seleccionar una URL de competición.
