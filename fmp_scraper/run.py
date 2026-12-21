@@ -30,7 +30,7 @@ def main():
     run_id=uuid.uuid4().hex
     start=time.monotonic()
     report={'run_id':run_id,'started_at':datetime.now(timezone.utc).isoformat(),'status':'running',
-            'leagues':[],'matches':[],'followed_matches':[],'errors':[]}
+            'leagues':[],'matches':[],'followed_matches':[],'notices':[],'errors':[]}
     folder=DATA/'diagnostics'/run_id
     trace(f'INICIO_DIAGNOSTICO run_id={run_id} modo=una_vez')
     try:
@@ -63,12 +63,14 @@ def main():
             if code or detail['status']!='complete':
                 raise RuntimeError(f'Liga {league}: {detail.get("error",detail.get("cleanup_error","error de extracción"))}')
             rows=detail['matches']
+            notices=detail.get('notices',[])
+            report['notices'].extend(notices)
             valid=[m for m in rows if not m['bye']]
             followed=[m for m in valid if teams.intersection({m['home'].upper(),m['away'].upper()})]
             report['leagues'].append({'liga':league,'url':detail['calendar_url'],'groups':sorted({m['group'] for m in rows}),
                 'rows':len(rows),'matches':len(valid),'byes':len(rows)-len(valid),
                 'without_date':sum(not m['date'] for m in valid),'without_time':sum(not m['time'] for m in valid),
-                'followed':len(followed)})
+                'followed':len(followed),'notices':len(notices)})
             report['matches'].extend(valid)
             report['followed_matches'].extend(followed)
             trace(f'Liga {league}: {len(valid)} partidos reales; {len(followed)} de equipos seguidos')
@@ -101,7 +103,7 @@ def main():
             report['errors'].append('Copia privada: '+str(exc))
             trace('ERROR de copia privada: '+str(exc))
         trace(f'FIN_DIAGNOSTICO run_id={run_id} estado={report["status"]} ligas={len(report["leagues"])} '
-              f'partidos={len(report["matches"])} seguidos={len(report["followed_matches"])} duracion={report["seconds"]}s; servicio detenido al salir')
+              f'partidos={len(report["matches"])} seguidos={len(report["followed_matches"])} avisos={len(report["notices"])} duracion={report["seconds"]}s; servicio detenido al salir')
     return 0 if report['status']=='complete' else 1
 
 if __name__=='__main__':
