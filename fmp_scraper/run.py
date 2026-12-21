@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
-from probe import save_json
+from probe import save_json, enrich_venues
 from calendar_sync import GoogleCalendar, plan, default_prefix, notice_partition
 
 DATA=Path('/data')
@@ -91,7 +91,7 @@ def probe(run,arg,out,timeout,extra=()):
 
 def telegram(run,settings):
     if settings['notify_mode']=='off': return
-    if settings['notify_mode']=='changes' and run['status']!='error' and not run['applied'] and not run.get('deferred'): return
+    if settings['notify_mode']=='changes' and run['status']!='error' and not run['applied'] and not run.get('deferred') and not run.get('venue_warnings'): return
     secret=read(DATA/'telegram.json',{})
     if not secret.get('token') or not secret.get('chat_id'): return
     try:
@@ -99,12 +99,13 @@ def telegram(run,settings):
         lines=[f"FMP · {run['status']}",f"Ligas: {len(run['leagues'])} · partidos: {run['matches']} · seguidos: {run['followed']}",
                f"Altas: {sum(x['action']=='create' for x in run['applied'])} · cambios: {sum(x['action']=='update' for x in run['applied'])}"]
         if run['error']: lines.append('Error: '+run['error'])
+        for warning in run.get('venue_warnings',[]): lines.append('Pistas: '+warning)
         if run.get('deferred'):
             lines.append(f"En revisión por avisos: {len(run['deferred'])} partido(s), sin modificar")
             for m in run['deferred'][:5]: lines.append(m['title']+' · '+', '.join(m['reasons']))
         for op in run['applied'][:15]:
-            lines.append(('Nuevo: ' if op['action']=='create' else 'Cambio: ')+op['after']['title']+' · '+op['after']['when'])
-            if 'before' in op: lines.append('Antes: '+op['before']['title']+' · '+op['before']['when'])
+            lines.append(('Nuevo: ' if op['action']=='create' else 'Cambio: ')+op['after']['title']+' · '+op['after']['when']+(' · Pista: '+op['after']['location'] if op['after'].get('location') else ''))
+            if 'before' in op: lines.append('Antes: '+op['before']['title']+' · '+op['before']['when']+(' · Pista: '+op['before']['location'] if op['before'].get('location') else ''))
         if len(run['applied'])>15: lines.append(f"… {len(run['applied'])-15} más; consulta el historial.")
         r=requests.post('https://api.telegram.org/bot'+secret['token']+'/sendMessage',json={'chat_id':secret['chat_id'],'text':'\n'.join(lines)[:3900]},timeout=15)
         if r.status_code!=200 or not r.json().get('ok'): raise RuntimeError('Telegram rechazó el envío')
@@ -146,7 +147,7 @@ def process(run,settings,kind,season):
         leagues={}
         for t in targets: leagues.setdefault((t['season_id'],t['league_id']),[]).append(t)
         if len({l for _,l in leagues})!=len(leagues): raise ValueError('Liga ambigua entre temporadas')
-        pairs=[]; all_rows=[]
+        pairs=[]; all_rows=[]; agenda_blocked=False
         for (sid,lid),selected in leagues.items():
             detail=None
             for attempt in range(settings['retries']+1):
@@ -163,13 +164,27 @@ def process(run,settings,kind,season):
             if detail.get('season_label')!=selected[0]['season_label']:
                 raise ValueError('Temporada del calendario no coincide con catálogo')
             rows=[m for m in detail['matches'] if not m['bye']]
+            venue_stats={'agenda_matches':0,'locations':0,'unmatched':0,'ambiguous':0,'without_location':0}
+            if not agenda_blocked:
+                try:
+                    agenda=probe(run,'agenda',folder/f'{lid}-agenda.json',150,[lid])
+                    venue_stats=enrich_venues(rows,agenda['matches'])
+                    trace(run,f'Liga {lid}: pistas de agenda {venue_stats}')
+                    if venue_stats['unmatched'] or venue_stats['ambiguous']:
+                        run['venue_warnings'].append(f"Liga {lid}: {venue_stats['unmatched']} sin correspondencia y {venue_stats['ambiguous']} ambiguos en agenda; ubicaciones no modificadas para ellos")
+                except Exception as exc:
+                    agenda_blocked='bloqueo' in str(exc).lower()
+                    warning=f'Liga {lid}: agenda de pistas no disponible; se conserva el calendario principal y las ubicaciones existentes'
+                    run['venue_warnings'].append(warning);trace(run,warning)
+            else:
+                run['venue_warnings'].append(f'Liga {lid}: agenda omitida tras bloqueo de acceso')
             all_rows.extend(rows)
             followed=select_pairs(rows,selected,lid)
             pairs.extend(followed);run['matches']+=len(rows);run['followed']+=len(followed)
-            run['leagues'].append({'id':lid,'matches':len(rows),'followed':len(followed)})
+            run['leagues'].append({'id':lid,'matches':len(rows),'followed':len(followed),**venue_stats,'followed_locations':sum(bool(m.get('location')) for m,t in followed)})
             run['notices'].extend(detail.get('notices',[]))
             trace(run,f'Liga {lid}: {len(rows)} partidos; {len(followed)} seguidos')
-        save_json(PUBLIC,{'run_id':run['id'],'matches':all_rows,'followed_matches':[m for m,t in pairs],'notices':run['notices']})
+        save_json(PUBLIC,{'run_id':run['id'],'matches':all_rows,'followed_matches':[m for m,t in pairs],'notices':run['notices'],'venue_warnings':run['venue_warnings'],'leagues':run['leagues']})
         if not settings['calendar_id'] or not (DATA/'google.json').exists():
             run['status']='extracted'; return
         trace(run,'Google Calendar: lectura y conciliación')
@@ -226,7 +241,7 @@ def launch(kind='preview',season=''):
         if STATE['running']: raise ValueError('Ya hay una ejecución en curso')
         settings=validate(cfg()) if kind!='catalog' else cfg()
         run={'id':uuid.uuid4().hex,'kind':kind,'started':now(),'status':'running','log':[],'leagues':[],
-             'matches':0,'followed':0,'notices':[],'deferred':[],'warnings':[],'changes':[],'applied':[],'error':''}
+             'matches':0,'followed':0,'notices':[],'deferred':[],'warnings':[],'venue_warnings':[],'changes':[],'applied':[],'error':''}
         STATE.update(running=True,current=run,next_run=None)
         threading.Thread(target=process,args=(run,settings,kind,season),daemon=True).start()
 
