@@ -1,4 +1,4 @@
-# FMP Scraper 0.2.3
+# FMP Scraper 0.2.4
 
 Extracción local de calendarios públicos FMP mediante Chromium y Selenium. Al pulsar **Iniciar**, realiza una única ejecución, procesa las ligas configuradas, guarda el informe y termina. No hay temporizador, reintentos, ni servidor web. Mantén desactivados el arranque automático y watchdog.
 
@@ -19,3 +19,5 @@ El archivo persistente `fmp-result.json` está en la carpeta de configuración p
 No se exportan descansos como partidos reales. Las fechas u horas ausentes y resultados no publicados se mantienen nulos. Los identificadores oficiales no disponibles se dejan vacíos. Un error o bloqueo detiene la extracción sin reintentar; el resultado parcial queda marcado como error. Esta versión no escribe en SynCal ni en Google Calendar.
 
 La estructura del calendario se contrastó con datos reales de la liga 4826. Se requiere comprobación en HAOS de la navegación y de otras ligas.
+
+Los avisos de suspensión, aplazamiento o cancelación publicados como filas independientes se conservan en `notices` y se registran como `AVISO`. Se indica la jornada y la posición en el grupo; no se atribuyen automáticamente a un partido hasta confirmar la asociación. No se inventan marcadores.
