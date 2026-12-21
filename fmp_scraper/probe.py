@@ -4,6 +4,9 @@ import re
 import sys
 import time
 from datetime import datetime
+from collections import Counter
+import unicodedata
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -379,6 +382,148 @@ def browse(url, profile, out):
         trace(f'Liga finalizada: {report["status"]}; {report["seconds"]} s')
     return 0 if report['status']=='complete' else 1
 
-if __name__=='__main__':
-    sys.exit(discover(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4] if len(sys.argv)>4 else '') if sys.argv[1]=='catalog' else browse(sys.argv[1],Path(sys.argv[2]),Path(sys.argv[3])))
+# Agenda: complementary public source, never authoritative for results or dates.
+AGENDA = 'https://competiciones.fmp.es/'
+MONTHS = dict(zip(
+    'january february march april may june july august september october november december'.split(), range(1,13)))
+MONTHS.update(zip(
+    'enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre'.split(), range(1,13)))
+MONTHS['setiembre']=9
 
+def agenda_date(value):
+    # The published heading is e.g. Saturday, 16 January 2027 or sábado, 16 de enero de 2027.
+    m=re.fullmatch(r'[^,]+,\s*(\d{1,2})\s+(?:de\s+)?([a-z]+)\s+(?:de\s+)?(20\d{2})', normalize(value).lower())
+    if not m or m[2] not in MONTHS:
+        raise ValueError('Fecha de agenda no reconocida')
+    return datetime(int(m[3]),MONTHS[m[2]],int(m[1])).date().isoformat()
+
+def agenda_time(value):
+    if not value or value in ('--:--','00:00'):
+        return None
+    return datetime.strptime(value,'%H:%M').strftime('%H:%M')
+
+def parse_agenda(snap, league_id):
+    """Check selected competition, period, count and every visible card."""
+    if snap['competition']!='hp-'+str(league_id) or snap['club'] or snap['venue'] or snap['search']:
+        raise ValueError('Filtros de agenda no coinciden con la liga solicitada')
+    if not any(normalize(x).lower() in ('whole season','toda la temporada','temporada completa','temporada') for x in snap['period']):
+        raise ValueError('Periodo completo de agenda no verificable')
+    count=re.fullmatch(r'(\d+)\s+(?:matches|match|partidos|partido)',normalize(snap['count']),re.I)
+    if not count or int(count[1])!=len(snap['cards']):
+        raise ValueError('Recuento de agenda incompleto')
+    result=[]
+    for c in snap['cards']:
+        link=urlparse(c['href'])
+        q=parse_qs(link.query)
+        if link.scheme!='https' or link.hostname not in ('www.hockeypatines.fmp.es','hockeypatines.fmp.es') or q.get('liga')!=[str(league_id)] or q.get('vista')!=['calendar']:
+            raise ValueError('Enlace de agenda fuera de la liga solicitada')
+        if not all(normalize(c[k]) for k in ('home','away','group','day','time')):
+            raise ValueError('Encuentro de agenda incompleto')
+        result.append({'league_id':str(league_id),'group':normalize(c['group']),
+            'home':normalize(c['home']),'away':normalize(c['away']),
+            'date':agenda_date(c['day']),'time':agenda_time(c['time']),
+            'location':normalize(c['location'])})
+    return result
+
+def venue_name(s):
+    # Only Unicode/case/whitespace normalization, not approximate matching.
+    return normalize(unicodedata.normalize('NFC',str(s or ''))).casefold()
+
+def enrich_venues(matches, agenda, today=None):
+    """Join one-to-one on league, ordered teams, ISO date, phase and compatible time."""
+    today=today or datetime.now(ZoneInfo('Europe/Madrid')).date().isoformat()
+    def compatible(m,a):
+        return (str(m['league_id'])==a['league_id'] and m.get('date')==a['date']
+            and venue_name(m['home'])==venue_name(a['home']) and venue_name(m['away'])==venue_name(a['away'])
+            and (not m.get('group') or venue_name(m['group'])==venue_name(a['group']))
+            and agenda_time(m.get('time'))==a['time'])
+    candidates=[[i for i,m in enumerate(matches) if compatible(m,a)] for a in agenda]
+    occurrence=Counter(i for indexes in candidates for i in indexes)
+    stats={'agenda_matches':len(agenda),'locations':0,'unmatched':0,'ambiguous':0,'without_location':0}
+    for a,indexes in zip(agenda,candidates):
+        if not indexes:
+            stats['unmatched']+=1; continue
+        if len(indexes)!=1 or occurrence[indexes[0]]!=1:
+            stats['ambiguous']+=1; continue
+        m=matches[indexes[0]]
+        if not a['location']:
+            stats['without_location']+=1; continue
+        if m.get('bye') or m['date']<today or m.get('home_score') is not None or m.get('away_score') is not None:
+            continue
+        m['location']=a['location']
+        m['location_source']=AGENDA+'?periodo=temporada&comp=hp-'+a['league_id']
+        stats['locations']+=1
+    return stats
+
+def browse_agenda(league_id, profile, out):
+    from selenium import webdriver
+    from selenium.webdriver.chrome.service import Service
+    from selenium.webdriver.common.by import By
+    report={'status':'error','matches':[]}
+    driver=None
+    started=time.monotonic()
+    try:
+        if not league_id.isdigit():
+            raise ValueError('ID de liga inválido')
+        url=AGENDA+'?periodo=temporada&comp=hp-'+league_id
+        options=webdriver.ChromeOptions()
+        options.binary_location='/usr/bin/chromium'
+        options.add_argument('--user-data-dir='+str(profile))
+        options.add_argument('--lang=es-ES')
+        options.add_argument('--window-size=1280,900')
+        print(f'[FMP] Agenda {league_id}: abriendo página oficial',flush=True)
+        driver=webdriver.Chrome(service=Service('/usr/bin/chromedriver'),options=options)
+        driver.set_page_load_timeout(60)
+        driver.get(url)
+        previous=None
+        stable=0
+        deadline=time.monotonic()+40
+        while time.monotonic()<deadline:
+            body=driver.find_element(By.TAG_NAME,'body').text
+            if any(s in body.lower() for s in BLOCK):
+                raise RuntimeError('Posible bloqueo de acceso a agenda; detenido sin reintentar')
+            snap=driver.execute_script("""
+                const visible=e=>e && e.getClientRects().length && getComputedStyle(e).visibility!=='hidden';
+                const txt=(el,sel)=>{const e=el.querySelector(sel);return visible(e)?e.innerText.trim():''};
+                const val=id=>document.getElementById(id)?.value;
+                return {competition:val('sidgad-ag-comp'),club:val('sidgad-ag-club'),venue:val('sidgad-ag-pista'),
+                  search:document.querySelector('main input[type=search]')?.value || '',
+                  period:[...document.querySelectorAll('main button[aria-pressed=true]')].filter(visible).map(e=>e.innerText),
+                  count:txt(document,'.sidgad-ag-resumen'),
+                  cards:[...document.querySelectorAll('#sidgad-agenda-lista a.sidgad-ag-partido')].filter(visible).map(a=>({
+                    day:a.parentElement.previousElementSibling?.innerText || '',
+                    href:a.href,group:txt(a,'.sidgad-ag-comp'),home:txt(a,'.sidgad-ag-local'),
+                    away:txt(a,'.sidgad-ag-visitante'),time:txt(a,'.sidgad-ag-hora'),location:txt(a,'.sidgad-ag-pista')
+                  }))};
+            """)
+            if snap==previous and snap.get('count'):
+                stable+=1
+                if stable>=3: break
+            else:
+                stable=0
+            previous=snap
+            time.sleep(1)
+        else:
+            raise RuntimeError('Agenda no disponible o inestable')
+        final=urlparse(driver.current_url)
+        if final.hostname!='competiciones.fmp.es' or parse_qs(final.query).get('comp')!=['hp-'+league_id] or parse_qs(final.query).get('periodo')!=['temporada']:
+            raise RuntimeError('La agenda final no corresponde a la liga solicitada')
+        report['raw']=snap
+        report.update(status='complete',matches=parse_agenda(snap,league_id))
+        print(f'[FMP] Agenda {league_id}: {len(report["matches"])} encuentros visibles',flush=True)
+    except Exception as exc:
+        report['error']=str(exc)[:500]
+        print('[FMP] Agenda: '+report['error'],flush=True)
+    finally:
+        if driver is not None:
+            try: driver.quit()
+            except Exception:
+                report.update(status='error',error='No se pudo cerrar Chromium')
+        save_json(out,report)
+        print(f'[FMP] Agenda finalizada: {report["status"]}; {time.monotonic()-started:.1f} s',flush=True)
+    return 0 if report['status']=='complete' else 1
+
+if __name__=='__main__':
+    if sys.argv[1]=='agenda':
+        sys.exit(browse_agenda(sys.argv[4],Path(sys.argv[2]),Path(sys.argv[3])))
+    sys.exit(discover(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4] if len(sys.argv)>4 else '') if sys.argv[1]=='catalog' else browse(sys.argv[1],Path(sys.argv[2]),Path(sys.argv[3])))
