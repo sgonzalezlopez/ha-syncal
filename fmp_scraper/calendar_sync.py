@@ -125,6 +125,8 @@ def plan(cfg, target_pairs, events):
         choices.append(matches)
     ops=[]
     for (m,t,b,key),candidates in zip(wanted,choices):
+        source={'league_id':str(m['league_id']),'group':m['group'],'round':m['round'],
+                'home_id':m['home_id'],'away_id':m['away_id'],'team_id':t['team_id'],'fixture':key}
         if len(candidates)>1 or any(claimed[e['id']]>1 for e in candidates):
             warnings.append('Identidad duplicada: '+b['summary']);continue
         if candidates:
@@ -137,13 +139,51 @@ def plan(cfg, target_pairs, events):
             if changes:
                 if not e.get('etag'):
                     warnings.append('Evento sin versión: '+b['summary']);continue
-                ops.append({'action':'update','id':e['id'],'etag':e['etag'],'fields':changes,'before':summary(e),'after':summary(b),'body':b})
+                ops.append({'action':'update','id':e['id'],'etag':e['etag'],'fields':changes,'source':source,'before':summary(e),'after':summary(b),'body':b})
         else:
             if any(scope(e)==(str(m['league_id']),norm(t['name'])) and e['id'] not in claimed for e in events):
                 warnings.append('Evento antiguo sin reconciliar: '+b['summary']);continue
             b['id']=digest([cfg['calendar_id'],str(m['league_id']),norm(t['name']),key])
-            ops.append({'action':'create','id':b['id'],'after':summary(b),'body':b})
+            ops.append({'action':'create','id':b['id'],'source':source,'after':summary(b),'body':b})
     return ops,warnings
+
+def notice_partition(operations, pairs, all_rows, notices):
+    """Hold only fixtures in the verified notice scope; never infer identity by adjacency."""
+    def scope_key(m):
+        return str(m['league_id']),m['group'],int(m['round'])
+    def match_key(m):
+        return (*scope_key(m),str(m['home_id']),str(m['away_id']))
+    held={}
+    annotated=[]
+    for n in notices:
+        scoped=[m for m in all_rows if scope_key(m)==scope_key(n)]
+        if not scoped:
+            raise ValueError('Aviso sin ámbito verificable; revisión necesaria')
+        official=n.get('official_match_id')
+        exact=[m for m in scoped if official and m.get('idp')==official]
+        # An ID explicitly attached to the notice is usable only with one matching row.
+        candidates=exact if len(exact)==1 else scoped
+        annotated.append({**n,'association':'official_id' if len(exact)==1 else 'round_scope',
+                          'candidates':[{'home':m['home'],'away':m['away'],'idp':m.get('idp','')} for m in candidates]})
+        for m in candidates:
+            held.setdefault(match_key(m),[]).append(n['text'])
+    deferred=[]
+    deferred_keys=set()
+    for m,t in pairs:
+        if match_key(m) in held:
+            key=(fixture(t['season_id'],m),str(t['team_id']))
+            if key not in deferred_keys:
+                deferred_keys.add(key)
+                deferred.append({'fixture':key[0],'team_id':key[1],'league_id':m['league_id'],
+                   'round':m['round'],'title':m['home']+' – '+m['away'],'date':m.get('date'),
+                   'reasons':held[match_key(m)]})
+    eligible=[]
+    for op in operations:
+        src=op['source']
+        if (src['fixture'],str(src['team_id'])) not in deferred_keys:
+            eligible.append(op)
+    return eligible,deferred,annotated
+
 
 class GoogleCalendar:
     def __init__(self, path, calendar_id):
@@ -179,4 +219,5 @@ class GoogleCalendar:
         if r.status_code not in (200,201):
             raise RuntimeError(f'Google Calendar escritura HTTP {r.status_code}; revisar antes de reintentar')
         return r.json()['id']
+
 
