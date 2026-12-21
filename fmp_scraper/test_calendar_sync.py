@@ -1,6 +1,6 @@
 import unittest
 from datetime import date
-from calendar_sync import event_body, plan, private, fixture
+from calendar_sync import event_body, plan, private, fixture, default_prefix
 from probe import attach_ids, parse_calendar
 
 class TestCalendar(unittest.TestCase):
@@ -47,3 +47,18 @@ class TestCalendar(unittest.TestCase):
         result=select_pairs([self.m,other,same_name_other_id],[target],'42')
         self.assertEqual(len(result),1)
         self.assertEqual(result[0][0],self.m)
+
+
+    def test_default_prefixes(self):
+        self.assertEqual(default_prefix('CTO AUT JÚNIOR'), '🏒 Jun: ')
+        self.assertEqual(default_prefix('2ª AUTONÓMICA MASCULINA'), '🏒 2 Aut.: ')
+        self.assertEqual(default_prefix('1ª AUTONÓMICA FEMENINA'), '🏒 1 Aut. Fem.: ')
+        self.assertEqual(default_prefix('CTO AUT PREBENJAMÍN XS'), '🏒 Preben. XS: ')
+        self.assertEqual(default_prefix('CTO AUT ALEVÍN - 2ª DIVISIÓN'), '🏒 Alev. 2ª: ')
+        self.assertEqual(default_prefix('CTO AUT SUB-13 FEMENINO'), '🏒 Sub-13 Fem.: ')
+
+    def test_prefix_space(self):
+        self.t['prefix']='🏒 Jun:'
+        self.assertIn('Jun: LOCAL',event_body(self.m,self.t,self.cfg)['summary'])
+        self.t['prefix']=''
+        self.assertNotIn('🏒',event_body(self.m,self.t,self.cfg)['summary'])
