@@ -1,110 +1,299 @@
-"""HAOS one-shot runner. No HTTP service, scheduler or automatic retries."""
+"""HAOS local SynCal dashboard, single worker and optional scheduler."""
 import json
 import os
 import pwd
+import secrets
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
-
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 from probe import save_json
+from calendar_sync import GoogleCalendar, plan
 
 DATA=Path('/data')
-EXPORT=Path('/config') / 'fmp-result.json'
-HOSTS={'fmp.es','www.fmp.es','hockeypatines.fmp.es','www.hockeypatines.fmp.es'}
+PUBLIC=Path('/config')/'fmp-result.json'
+PLATFORM='https://www.hockeypatines.fmp.es/'
+DEFAULT={'schedule_enabled':False,'interval_minutes':360,'retries':2,'retry_minutes':15,
+         'writes_enabled':False,'calendar_id':'','timezone':'Europe/Madrid','duration_min':90,
+         'reminder_min':30,'pending_color':'6','notify_mode':'changes','targets':[]}
+LOCK=threading.RLock()
+CSRF=secrets.token_urlsafe(32)
+STATE={'running':False,'next_run':None,'current':None}
+def now(): return datetime.now(timezone.utc).isoformat()
+def read(path,default):
+    try: return json.loads(path.read_text())
+    except FileNotFoundError: return default
+def cfg(): return {**DEFAULT,**read(DATA/'settings.json',{})}
+def catalogue(): return read(DATA/'catalog.json',{'seasons':[],'leagues':[]})
+def history(): return read(DATA/'history.json',[])
+def write_private(path,value):
+    save_json(path,value); path.chmod(0o600)
+def trace(run,msg):
+    line=f'[{now()}] {msg}'
+    print('[FMP] '+line,flush=True)
+    with LOCK:
+        run['log'].append(line)
+def validate(s):
+    out={**cfg(),**{k:v for k,v in s.items() if k in DEFAULT}}
+    for k,lo,hi in [('interval_minutes',60,10080),('retries',0,5),('retry_minutes',5,1440),('duration_min',15,360),('reminder_min',0,1440)]:
+        if type(out[k]) is not int or not lo<=out[k]<=hi: raise ValueError(f'Valor inválido: {k}')
+    for k in ('schedule_enabled','writes_enabled'):
+        if type(out[k]) is not bool: raise ValueError(f'Valor inválido: {k}')
+    if not isinstance(out['calendar_id'],str) or len(out['calendar_id'])>300: raise ValueError('Calendario inválido')
+    ZoneInfo(out['timezone'])
+    if out['pending_color'] not in list(map(str,range(1,12))): raise ValueError('Color inválido')
+    if out['notify_mode'] not in ('off','changes','all'): raise ValueError('Notificaciones inválidas')
+    known={(l['season_id'],l['id'],t['id']):(l,t) for l in catalogue()['leagues'] for t in l['teams']}
+    targets=[]; seen=set()
+    for t in out['targets']:
+        key=tuple(str(t.get(k,'')) for k in ('season_id','league_id','team_id'))
+        if key not in known or key in seen: raise ValueError('Equipo no disponible en catálogo o repetido')
+        seen.add(key); l,team=known[key]
+        prefix=t.get('prefix','🏒 ')
+        if not isinstance(prefix,str) or len(prefix)>60: raise ValueError('Prefijo inválido')
+        targets.append({'season_id':key[0],'season_label':l['season_label'],'league_id':key[1],
+                        'team_id':key[2],'name':team['name'],'prefix':prefix})
+    out['targets']=targets
+    if out['writes_enabled'] and (not out['calendar_id'] or not (DATA/'google.json').exists() or not targets):
+        raise ValueError('Configura calendario, credenciales y equipos antes de habilitar escrituras')
+    return out
 
-def trace(message):
-    print(f'[FMP] {datetime.now(timezone.utc).isoformat(timespec="seconds")} {message}',flush=True)
+def probe(run,arg,out,timeout,extra=()):
+    user=pwd.getpwnam('scraper')
+    profile=DATA/'profile'
+    profile.mkdir(exist_ok=True); os.chown(profile,user.pw_uid,user.pw_gid)
+    out.parent.mkdir(parents=True,exist_ok=True); os.chown(out.parent,user.pw_uid,user.pw_gid)
+    cmd=['runuser','-u','scraper','--','xvfb-run','-a','python3','-u','/app/probe.py',arg,str(profile),str(out),*extra]
+    proc=subprocess.Popen(cmd,start_new_session=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace')
+    def reader():
+        for line in proc.stdout: trace(run,line.rstrip()[:1000])
+    t=threading.Thread(target=reader,daemon=True);t.start()
+    try: code=proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try: os.killpg(proc.pid,signal.SIGKILL)
+        except ProcessLookupError: pass
+        proc.wait(); raise RuntimeError('Tiempo máximo agotado')
+    finally: t.join(timeout=3)
+    detail=read(out,{})
+    if code or detail.get('status')!='complete':
+        raise RuntimeError(detail.get('error','Extracción incompleta'))
+    return detail
 
-def validate_url(url):
-    p=urlparse(url)
-    ids=parse_qs(p.query).get('liga',[])
-    if p.scheme!='https' or p.hostname not in HOSTS or p.username or p.password or p.port not in (None,443) or len(ids)!=1 or not ids[0].isdigit():
-        raise ValueError('Configura una URL HTTPS oficial FMP con liga numérica')
-    return ids[0]
+def telegram(run,settings):
+    if settings['notify_mode']=='off': return
+    if settings['notify_mode']=='changes' and run['status']!='error' and not run['applied']: return
+    secret=read(DATA/'telegram.json',{})
+    if not secret.get('token') or not secret.get('chat_id'): return
+    try:
+        import requests
+        lines=[f"FMP · {run['status']}",f"Ligas: {len(run['leagues'])} · partidos: {run['matches']} · seguidos: {run['followed']}",
+               f"Altas: {sum(x['action']=='create' for x in run['applied'])} · cambios: {sum(x['action']=='update' for x in run['applied'])}"]
+        if run['error']: lines.append('Error: '+run['error'])
+        for op in run['applied'][:15]:
+            lines.append(('Nuevo: ' if op['action']=='create' else 'Cambio: ')+op['after']['title']+' · '+op['after']['when'])
+            if 'before' in op: lines.append('Antes: '+op['before']['title']+' · '+op['before']['when'])
+        if len(run['applied'])>15: lines.append(f"… {len(run['applied'])-15} más; consulta el historial.")
+        r=requests.post('https://api.telegram.org/bot'+secret['token']+'/sendMessage',json={'chat_id':secret['chat_id'],'text':'\n'.join(lines)[:3900]},timeout=15)
+        if r.status_code!=200 or not r.json().get('ok'): raise RuntimeError('Telegram rechazó el envío')
+        trace(run,'Telegram enviado')
+    except Exception: trace(run,'ERROR: no se pudo enviar Telegram (sin exponer credenciales)')
+
+def select_pairs(rows, selected, league_id):
+    """Scope by official league and team ID, never by team name."""
+    pairs=[]
+    for t in selected:
+        if str(t['league_id'])!=str(league_id):
+            raise ValueError('Equipo configurado en otra liga')
+        found=[m for m in rows if str(m['league_id'])==str(league_id) and
+               str(t['team_id']) in (m.get('home_id'),m.get('away_id'))]
+        if not found: raise ValueError('Equipo seguido sin partidos: '+t['name'])
+        pairs.extend((m,t) for m in found)
+    return pairs
+
+
+def process(run,settings,kind,season):
+    start=time.monotonic()
+    write_started=False
+    folder=DATA/'diagnostics'/run['id']
+    trace(run,'INICIO '+kind)
+    try:
+        if kind=='catalog':
+            detail=probe(run,'catalog',folder/'catalog.json',1200,[season])
+            with LOCK:
+                previous=catalogue()
+                lid=detail['season']['id']
+                leagues=[l for l in previous['leagues'] if l['season_id']!=lid]+detail['leagues']
+                # Replace only the fully read season; preserve other seasons.
+                write_private(DATA/'catalog.json',{'seasons':detail['seasons'],'leagues':leagues,'updated_at':now()})
+            run['leagues']=[{'id':l['id'],'name':l['name'],'teams':len(l['teams'])} for l in detail['leagues']]
+            run['status']='complete'
+            return
+        targets=settings['targets']
+        if not targets: raise ValueError('Selecciona equipos del catálogo antes de sincronizar')
+        leagues={}
+        for t in targets: leagues.setdefault((t['season_id'],t['league_id']),[]).append(t)
+        if len({l for _,l in leagues})!=len(leagues): raise ValueError('Liga ambigua entre temporadas')
+        pairs=[]; all_rows=[]
+        for (sid,lid),selected in leagues.items():
+            detail=None
+            for attempt in range(settings['retries']+1):
+                try:
+                    trace(run,f'Liga {lid}; intento {attempt+1}/{settings["retries"]+1}')
+                    detail=probe(run,PLATFORM+'?liga='+lid,folder/f'{lid}-{attempt}.json',180)
+                    break
+                except Exception as exc:
+                    message=str(exc)
+                    if attempt==settings['retries'] or any(x in message.lower() for x in ('bloqueo','ambigua','desconocida','incompleta','id oficial','no coincide','no verificable')):
+                        raise
+                    trace(run,f'Fallo de lectura: {message[:300]}; próximo intento en {settings["retry_minutes"]} min')
+                    time.sleep(settings['retry_minutes']*60)
+            if detail.get('season_label')!=selected[0]['season_label']:
+                raise ValueError('Temporada del calendario no coincide con catálogo')
+            rows=[m for m in detail['matches'] if not m['bye']]
+            all_rows.extend(rows)
+            followed=select_pairs(rows,selected,lid)
+            pairs.extend(followed);run['matches']+=len(rows);run['followed']+=len(followed)
+            run['leagues'].append({'id':lid,'matches':len(rows),'followed':len(followed)})
+            run['notices'].extend(detail.get('notices',[]))
+            trace(run,f'Liga {lid}: {len(rows)} partidos; {len(followed)} seguidos')
+        save_json(PUBLIC,{'run_id':run['id'],'matches':all_rows,'followed_matches':[m for m,t in pairs],'notices':run['notices']})
+        if not settings['calendar_id'] or not (DATA/'google.json').exists():
+            run['status']='extracted'; return
+        trace(run,'Google Calendar: lectura y conciliación')
+        google=GoogleCalendar(DATA/'google.json',settings['calendar_id'])
+        ops,warnings=plan(settings,pairs,google.read())
+        run['warnings']=warnings
+        run['changes']=[{k:v for k,v in op.items() if k not in ('body','etag','id')} for op in ops]
+        trace(run,f'Plan: {len(ops)} operaciones; {len(warnings)} conflictos; 0 bajas')
+        if kind=='preview' or not settings['writes_enabled']:
+            run['status']='preview'; return
+        if warnings or run['notices']:
+            raise ValueError('Existen incidencias de identidad o avisos sin asociar; no se aplican cambios')
+        # No retry after any calendar write, including uncertain responses.
+        trace(run,'Aplicando altas y modificaciones')
+        for op in ops:
+            write_started=True
+            google.apply(op)
+            run['applied'].append({k:v for k,v in op.items() if k not in ('body','etag','id')})
+            trace(run,'Aplicado: '+op['after']['title'])
+        run['status']='complete'
+    except Exception as e:
+        run['status']='error'
+        # No raw third-party exception URLs or credential information in reports.
+        message=str(e)[:500]
+        run['error']=message if not any(w in message.lower() for w in ('token','credential','private_key','https://')) else 'Error de conexión o credenciales; revisa la configuración'
+        trace(run,'ERROR '+run['error'])
+        if write_started:
+            with LOCK:
+                current=cfg();current.update(writes_enabled=False,schedule_enabled=False)
+                write_private(DATA/'settings.json',current)
+            trace(run,'Escrituras y programación pausadas: revisar posible aplicación parcial')
+    finally:
+        if kind!='catalog': telegram(run,settings)
+        run['finished']=now();run['seconds']=round(time.monotonic()-start,1)
+        trace(run,f'FIN_DIAGNOSTICO estado={run["status"]} partidos={run["matches"]} seguidos={run["followed"]} duración={run["seconds"]}s')
+        with LOCK:
+            try:
+                write_private(DATA/'history.json',[run]+history()[:99])
+            finally:
+                STATE.update(running=False,current=None)
+                schedule_next()
+
+def schedule_next():
+    s=cfg()
+    STATE['next_run']=time.time()+s['interval_minutes']*60 if s['schedule_enabled'] else None
+
+def launch(kind='preview',season=''):
+    with LOCK:
+        if STATE['running']: raise ValueError('Ya hay una ejecución en curso')
+        settings=validate(cfg()) if kind!='catalog' else cfg()
+        run={'id':uuid.uuid4().hex,'kind':kind,'started':now(),'status':'running','log':[],'leagues':[],
+             'matches':0,'followed':0,'notices':[],'warnings':[],'changes':[],'applied':[],'error':''}
+        STATE.update(running=True,current=run,next_run=None)
+        threading.Thread(target=process,args=(run,settings,kind,season),daemon=True).start()
+
+def scheduler():
+    while True:
+        time.sleep(2)
+        with LOCK:
+            if not STATE['running'] and STATE['next_run'] and time.time()>=STATE['next_run']:
+                try:
+                    launch('sync' if cfg()['writes_enabled'] else 'preview')
+                except ValueError as exc:
+                    print('[FMP] Programación no ejecutada: '+str(exc),flush=True)
+                    current=cfg();current['schedule_enabled']=False
+                    write_private(DATA/'settings.json',current);STATE['next_run']=None
+
+class Handler(BaseHTTPRequestHandler):
+    def send(self,status,data,mime='application/json'):
+        if mime=='application/json': data=json.dumps(data,ensure_ascii=False).encode()
+        self.send_response(status);self.send_header('Content-Type',mime)
+        self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store')
+        self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(data)
+    def allowed(self): return self.client_address[0]=='172.30.32.2'
+    def do_GET(self):
+        if not self.allowed(): return self.send(403,{'error':'Solo Ingress'})
+        path=urlparse(self.path).path
+        if path in ('','/'):
+            return self.send(200,Path('/app/panel.html').read_bytes(),'text/html; charset=utf-8')
+        if path=='/api/state':
+            with LOCK:
+                s=cfg()
+                return self.send(200,{'settings':s,'catalog':catalogue(),'history':history(),'state':STATE,
+                  'google_configured':(DATA/'google.json').exists(),'telegram_configured':(DATA/'telegram.json').exists(),'csrf':CSRF})
+        self.send(404,{'error':'No encontrado'})
+    def do_POST(self):
+        if not self.allowed(): return self.send(403,{'error':'Solo Ingress'})
+        if not secrets.compare_digest(self.headers.get('X-CSRF-Token',''),CSRF): return self.send(403,{'error':'CSRF'})
+        try:
+            n=int(self.headers.get('Content-Length','0'))
+            if not 0<n<=100000 or self.headers.get_content_type()!='application/json': raise ValueError('Petición inválida')
+            d=json.loads(self.rfile.read(n)); path=urlparse(self.path).path
+            with LOCK:
+                if path=='/api/settings':
+                    if STATE['running']: raise ValueError('Espera a que termine la ejecución')
+                    s=validate(d);write_private(DATA/'settings.json',s);schedule_next()
+                elif path=='/api/secrets':
+                    if STATE['running']: raise ValueError('Espera a que termine la ejecución')
+                    if 'google' in d:
+                        g=d['google']
+                        if not isinstance(g,dict) or g.get('type')!='service_account' or not all(g.get(k) for k in ('client_email','private_key','token_uri')) or g['token_uri']!='https://oauth2.googleapis.com/token':
+                            raise ValueError('JSON de cuenta de servicio Google inválido')
+                        # Allow only Google's standard token endpoint.
+                        write_private(DATA/'google.json',g)
+                    if 'telegram' in d:
+                        t=d['telegram']
+                        import re
+                        if not re.fullmatch(r'\d+:[A-Za-z0-9_-]+',t.get('token','')) or not re.fullmatch(r'-?\d+',t.get('chat_id','')):
+                            raise ValueError('Token o chat ID de Telegram inválido')
+                        write_private(DATA/'telegram.json',t)
+                elif path=='/api/run':
+                    kind=d.get('kind')
+                    if kind not in ('preview','sync','catalog'): raise ValueError('Acción inválida')
+                    season=str(d.get('season',''))
+                    if season and not season.isdigit(): raise ValueError('Temporada inválida')
+                    if kind=='sync' and not cfg()['writes_enabled']: raise ValueError('Escrituras deshabilitadas')
+                    launch(kind,season)
+                else: return self.send(404,{'error':'No encontrado'})
+            self.send(200,{'ok':True})
+        except (ValueError,TypeError,KeyError) as e:
+            self.send(400,{'error':str(e)[:300]})
+        except Exception:
+            self.send(500,{'error':'Error interno'})
 
 def main():
-    run_id=uuid.uuid4().hex
-    start=time.monotonic()
-    report={'run_id':run_id,'started_at':datetime.now(timezone.utc).isoformat(),'status':'running',
-            'leagues':[],'matches':[],'followed_matches':[],'notices':[],'errors':[]}
-    folder=DATA/'diagnostics'/run_id
-    trace(f'INICIO_DIAGNOSTICO run_id={run_id} modo=una_vez')
-    try:
-        save_json(EXPORT,report)
-        options=json.loads((DATA/'options.json').read_text())
-        urls=[options['url']]+options.get('additional_urls',[])
-        teams={str(t).strip().upper() for t in options.get('teams',[]) if t.strip()}
-        ids=[validate_url(url) for url in urls]
-        if len(set(ids))!=len(ids):
-            raise ValueError('Ligas duplicadas en configuración')
-        user=pwd.getpwnam('scraper')
-        profile=DATA/'profile'
-        for p in (profile,folder):
-            p.mkdir(parents=True,exist_ok=True)
-            os.chown(p,user.pw_uid,user.pw_gid)
-        for i,(url,league) in enumerate(zip(urls,ids),1):
-            trace(f'Liga {i}/{len(urls)}: {league}')
-            result_path=folder/f'{league}.json'
-            command=['runuser','-u','scraper','--','xvfb-run','-a','python3','-u','/app/probe.py',url,str(profile),str(result_path)]
-            proc=subprocess.Popen(command,start_new_session=True)
-            try:
-                code=proc.wait(timeout=180)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid,signal.SIGKILL)
-                proc.wait()
-                raise RuntimeError(f'Liga {league}: tiempo máximo de 180 s agotado')
-            if not result_path.is_file():
-                raise RuntimeError(f'Liga {league}: no se generó informe (código {code})')
-            detail=json.loads(result_path.read_text())
-            if code or detail['status']!='complete':
-                raise RuntimeError(f'Liga {league}: {detail.get("error",detail.get("cleanup_error","error de extracción"))}')
-            rows=detail['matches']
-            notices=detail.get('notices',[])
-            report['notices'].extend(notices)
-            valid=[m for m in rows if not m['bye']]
-            followed=[m for m in valid if teams.intersection({m['home'].upper(),m['away'].upper()})]
-            report['leagues'].append({'liga':league,'url':detail['calendar_url'],'groups':sorted({m['group'] for m in rows}),
-                'rows':len(rows),'matches':len(valid),'byes':len(rows)-len(valid),
-                'without_date':sum(not m['date'] for m in valid),'without_time':sum(not m['time'] for m in valid),
-                'followed':len(followed),'notices':len(notices)})
-            report['matches'].extend(valid)
-            report['followed_matches'].extend(followed)
-            trace(f'Liga {league}: {len(valid)} partidos reales; {len(followed)} de equipos seguidos')
-            for m in followed:
-                trace('PARTIDO '+json.dumps(m,ensure_ascii=False,separators=(',',':')))
-        if teams:
-            found={t.upper() for m in report['followed_matches'] for t in (m['home'],m['away'])}
-            if teams-found:
-                raise ValueError('Equipos configurados no encontrados: '+', '.join(sorted(teams-found)))
-        report['status']='complete'
-    except Exception as exc:
-        report['status']='error'
-        report['errors'].append(str(exc)[:1500])
-        trace('ERROR '+str(exc)[:1500])
-    finally:
-        report['finished_at']=datetime.now(timezone.utc).isoformat()
-        report['seconds']=round(time.monotonic()-start,2)
-        trace('Guardando resultado persistente')
-        try:
-            save_json(EXPORT,report)
-        except Exception as exc:
-            report['status']='error'
-            report['errors'].append('Exportación: '+str(exc))
-            trace('ERROR de exportación: '+str(exc))
-        try:
-            folder.mkdir(parents=True,exist_ok=True)
-            save_json(folder/'summary.json',report)
-        except Exception as exc:
-            report['status']='error'
-            report['errors'].append('Copia privada: '+str(exc))
-            trace('ERROR de copia privada: '+str(exc))
-        trace(f'FIN_DIAGNOSTICO run_id={run_id} estado={report["status"]} ligas={len(report["leagues"])} '
-              f'partidos={len(report["matches"])} seguidos={len(report["followed_matches"])} avisos={len(report["notices"])} duracion={report["seconds"]}s; servicio detenido al salir')
-    return 0 if report['status']=='complete' else 1
-
-if __name__=='__main__':
-    raise SystemExit(main())
+    os.umask(0o077)
+    # The unprivileged browser must traverse its own folders, not private credentials.
+    (DATA/'diagnostics').mkdir(exist_ok=True,mode=0o755)
+    (DATA/'diagnostics').chmod(0o755)
+    schedule_next()
+    threading.Thread(target=scheduler,daemon=True).start()
+    print('[FMP] Panel local activo; programación desactivada por defecto',flush=True)
+    ThreadingHTTPServer(('0.0.0.0',8099),Handler).serve_forever()
+if __name__=='__main__': main()
