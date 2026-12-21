@@ -219,9 +219,16 @@ def notice_partition(operations, pairs, all_rows, notices):
         exact=[m for m in scoped if official and m.get('idp')==official]
         # An ID explicitly attached to the notice is usable only with one matching row.
         candidates=exact if len(exact)==1 else scoped
+        # A generic round notice is not evidence that a specific completed fixture
+        # was suspended. An explicit but unresolvable official ID remains conservative.
+        protected=[m for m in candidates if official or m.get('home_score') is None or m.get('away_score') is None]
+        def describe(m):
+            return {'home':m['home'],'away':m['away'],'idp':m.get('idp','')}
         annotated.append({**n,'association':'official_id' if len(exact)==1 else 'round_scope',
-                          'candidates':[{'home':m['home'],'away':m['away'],'idp':m.get('idp','')} for m in candidates]})
-        for m in candidates:
+                          'candidates':[describe(m) for m in candidates],
+                          'held_candidates':[describe(m) for m in protected],
+                          'played_excluded':len(candidates)-len(protected)})
+        for m in protected:
             held.setdefault(match_key(m),[]).append(n['text'])
     deferred=[]
     deferred_keys=set()
@@ -253,11 +260,11 @@ def confirmed_notice_updates(cfg,pairs,events,deferred,annotated):
         m,t=roster[0]
         exact=[n for n in annotated if n['association']=='official_id' and n.get('official_match_id')==m.get('idp')
                and str(n['league_id'])==str(m['league_id']) and n['group']==m['group'] and n['round']==m['round']]
-        if m.get('home_score') is not None or m.get('away_score') is not None:
-            item['calendar_status']='aviso y resultado contradictorios; sin modificar'
-            continue
         if not exact:
             item['calendar_status']='sin asociación oficial inequívoca'
+            continue
+        if m.get('home_score') is not None or m.get('away_score') is not None:
+            item['calendar_status']='aviso y resultado contradictorios; sin modificar'
             continue
         # A match may also be held by a round-scope notice. Do not assign those notices.
         reasons=list(dict.fromkeys(n['text'] for n in exact))

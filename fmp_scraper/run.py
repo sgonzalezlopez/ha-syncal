@@ -116,7 +116,7 @@ def telegram_lines(run,settings,previous):
     resolved=notice_keys(previous)-notice_keys(run) if run['status'] in ('complete','partial') else set()
     for old in previous.get('deferred',[]):
         if (old['fixture'],str(old['team_id']),tuple(sorted(old['reasons']))) in resolved:
-            lines.append('Aviso ya no publicado: '+old['title'])
+            lines.append('Partido fuera de revisión: '+old['title'])
     for op in run['applied']:
         after=op['after']; before=op.get('before',{})
         if op['action']=='create':

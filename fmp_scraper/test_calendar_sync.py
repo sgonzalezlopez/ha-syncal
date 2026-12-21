@@ -162,6 +162,43 @@ class TestCalendar(unittest.TestCase):
         self.assertEqual(annotated[0]['association'],'official_id')
         self.assertEqual(annotated[0]['candidates'][0]['home'],'OTRO')
 
+    def test_unassociated_notice_completed_matches_not_held(self):
+        from calendar_sync import notice_partition
+        played=dict(self.m,home_score=8,away_score=4,idp='123')
+        pending=dict(self.m,home='OTRO',home_id='3',away='LOCAL',away_id='1',idp='124')
+        pairs=[(played,self.t),(pending,self.t)]
+        ops,w=plan(self.cfg,pairs,[])
+        safe,held,annotated=notice_partition(ops,pairs,[played,pending],[{'league_id':'42','group':'','round':1,'text':'SUSPENDIDO LLUVIA'}])
+        self.assertEqual(len(safe),1)
+        self.assertIn('8–4',safe[0]['after']['title'])
+        self.assertEqual(len(held),1)
+        self.assertEqual(held[0]['title'],'OTRO – LOCAL')
+        self.assertEqual(annotated[0]['played_excluded'],1)
+        self.assertEqual(len(annotated[0]['held_candidates']),1)
+    def test_generic_notice_zero_zero_is_result(self):
+        from calendar_sync import notice_partition
+        played=dict(self.m,home_score=0,away_score=0)
+        pairs=[(played,self.t)]
+        ops,w=plan(self.cfg,pairs,[])
+        safe,held,annotated=notice_partition(ops,pairs,[played],[{'league_id':'42','group':'','round':1,'text':'SUSPENDIDO LLUVIA'}])
+        self.assertEqual(len(safe),1)
+        self.assertEqual(held,[])
+    def test_explicit_notice_with_score_still_held(self):
+        from calendar_sync import notice_partition,confirmed_notice_updates
+        played=dict(self.m,home_score=8,away_score=4,idp='123')
+        pairs=[(played,self.t)]
+        e=event_body(played,self.t,self.cfg);e.update(id='existing',etag='tag')
+        safe,held,annotated=notice_partition([],pairs,[played],[{'league_id':'42','group':'','round':1,'text':'SUSPENDIDO LLUVIA','official_match_id':'123'}])
+        self.assertEqual(len(held),1)
+        self.assertEqual(confirmed_notice_updates(self.cfg,pairs,[e],held,annotated),[])
+        self.assertIn('contradictorios',held[0]['calendar_status'])
+    def test_unknown_explicit_id_is_still_conservative(self):
+        from calendar_sync import notice_partition
+        played=dict(self.m,home_score=8,away_score=4,idp='123')
+        pairs=[(played,self.t)]
+        safe,held,annotated=notice_partition([],pairs,[played],[{'league_id':'42','group':'','round':1,'text':'SUSPENDIDO LLUVIA','official_match_id':'999'}])
+        self.assertEqual(len(held),1)
+        self.assertEqual(annotated[0]['played_excluded'],0)
     def test_notice_unknown_scope_blocks(self):
         from calendar_sync import notice_partition
         with self.assertRaises(ValueError):
