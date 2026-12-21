@@ -1,3 +1,3 @@
-# FMP Scraper 0.2.0
+# FMP Scraper 0.2.1
 
-Configura una URL HTTPS oficial FMP y arranca manualmente. Los registros muestran URL final, enlaces del portal y filas de tablas. Es un diagnóstico de estructura, no un extractor validado de partidos. Si se detecta bloqueo se detiene. No modifica Google Calendar ni envía datos a SynCal. Revisa los registros antes de seleccionar una URL de competición.
+Abre la interfaz web del complemento desde Home Assistant. Permite consultar la última captura, HTML como texto e informe JSON con frames, enlaces, tablas, formularios y errores del navegador. Los archivos se guardan en /data/diagnostics. Reinicia manualmente para repetir el diagnóstico. Ante un bloqueo se detienen los reintentos y se mantiene la interfaz. No se envían datos a SynCal ni se modifica Google Calendar. No se ha validado todavía esta versión en HAOS.
