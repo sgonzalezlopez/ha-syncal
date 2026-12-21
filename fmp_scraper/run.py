@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 from probe import save_json
-from calendar_sync import GoogleCalendar, plan, default_prefix
+from calendar_sync import GoogleCalendar, plan, default_prefix, notice_partition
 
 DATA=Path('/data')
 PUBLIC=Path('/config')/'fmp-result.json'
@@ -91,7 +91,7 @@ def probe(run,arg,out,timeout,extra=()):
 
 def telegram(run,settings):
     if settings['notify_mode']=='off': return
-    if settings['notify_mode']=='changes' and run['status']!='error' and not run['applied']: return
+    if settings['notify_mode']=='changes' and run['status']!='error' and not run['applied'] and not run.get('deferred'): return
     secret=read(DATA/'telegram.json',{})
     if not secret.get('token') or not secret.get('chat_id'): return
     try:
@@ -99,6 +99,9 @@ def telegram(run,settings):
         lines=[f"FMP · {run['status']}",f"Ligas: {len(run['leagues'])} · partidos: {run['matches']} · seguidos: {run['followed']}",
                f"Altas: {sum(x['action']=='create' for x in run['applied'])} · cambios: {sum(x['action']=='update' for x in run['applied'])}"]
         if run['error']: lines.append('Error: '+run['error'])
+        if run.get('deferred'):
+            lines.append(f"En revisión por avisos: {len(run['deferred'])} partido(s), sin modificar")
+            for m in run['deferred'][:5]: lines.append(m['title']+' · '+', '.join(m['reasons']))
         for op in run['applied'][:15]:
             lines.append(('Nuevo: ' if op['action']=='create' else 'Cambio: ')+op['after']['title']+' · '+op['after']['when'])
             if 'before' in op: lines.append('Antes: '+op['before']['title']+' · '+op['before']['when'])
@@ -173,12 +176,17 @@ def process(run,settings,kind,season):
         google=GoogleCalendar(DATA/'google.json',settings['calendar_id'])
         ops,warnings=plan(settings,pairs,google.read())
         run['warnings']=warnings
+        ops,deferred,annotated=notice_partition(ops,pairs,all_rows,run['notices'])
+        run['deferred']=deferred
+        run['notices']=annotated
+        for match in deferred:
+            trace(run,'EN REVISIÓN: '+match['title']+' · '+', '.join(match['reasons']))
         run['changes']=[{k:v for k,v in op.items() if k not in ('body','etag','id')} for op in ops]
-        trace(run,f'Plan: {len(ops)} operaciones; {len(warnings)} conflictos; 0 bajas')
+        trace(run,f'Plan: {len(ops)} operaciones; {len(warnings)} conflictos; 0 bajas; {len(deferred)} partidos en revisión')
         if kind=='preview' or not settings['writes_enabled']:
             run['status']='preview'; return
-        if warnings or run['notices']:
-            raise ValueError('Existen incidencias de identidad o avisos sin asociar; no se aplican cambios')
+        if warnings:
+            raise ValueError('Existen incidencias de identidad; no se aplican cambios')
         # No retry after any calendar write, including uncertain responses.
         trace(run,'Aplicando altas y modificaciones')
         for op in ops:
@@ -186,7 +194,7 @@ def process(run,settings,kind,season):
             google.apply(op)
             run['applied'].append({k:v for k,v in op.items() if k not in ('body','etag','id')})
             trace(run,'Aplicado: '+op['after']['title'])
-        run['status']='complete'
+        run['status']='partial' if deferred else 'complete'
     except Exception as e:
         run['status']='error'
         # No raw third-party exception URLs or credential information in reports.
@@ -218,7 +226,7 @@ def launch(kind='preview',season=''):
         if STATE['running']: raise ValueError('Ya hay una ejecución en curso')
         settings=validate(cfg()) if kind!='catalog' else cfg()
         run={'id':uuid.uuid4().hex,'kind':kind,'started':now(),'status':'running','log':[],'leagues':[],
-             'matches':0,'followed':0,'notices':[],'warnings':[],'changes':[],'applied':[],'error':''}
+             'matches':0,'followed':0,'notices':[],'deferred':[],'warnings':[],'changes':[],'applied':[],'error':''}
         STATE.update(running=True,current=run,next_run=None)
         threading.Thread(target=process,args=(run,settings,kind,season),daemon=True).start()
 
@@ -301,4 +309,5 @@ def main():
     print('[FMP] Panel local activo; programación desactivada por defecto',flush=True)
     ThreadingHTTPServer(('0.0.0.0',8099),Handler).serve_forever()
 if __name__=='__main__': main()
+
 
