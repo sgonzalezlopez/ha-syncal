@@ -1,5 +1,5 @@
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends chromium xvfb xauth python3 python3-selenium chromium-driver ca-certificates fonts-liberation && rm -rf /var/lib/apt/lists/*
-COPY run.py probe.py /app/
+RUN apt-get update && apt-get install -y --no-install-recommends chromium xvfb xauth python3 python3-selenium chromium-driver ca-certificates fonts-liberation python3-google-auth python3-requests && rm -rf /var/lib/apt/lists/*
+COPY run.py probe.py calendar_sync.py panel.html /app/
 RUN useradd -m scraper
 CMD ["python3", "-u", "/app/run.py"]
