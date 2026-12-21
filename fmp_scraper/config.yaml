@@ -1,19 +1,22 @@
 name: FMP Scraper
-version: '0.2.2'
+version: '0.2.3'
 slug: fmp_scraper
-description: Diagnóstico de acceso a calendarios FMP
+description: Extracción de calendarios FMP en una ejecución
 arch:
   - aarch64
 startup: application
 boot: manual
 init: false
+map:
+  - type: addon_config
+    read_only: false
 options:
   url: ''
-  interval_minutes: 360
+  additional_urls: []
+  teams: []
 schema:
   url: str
-  interval_minutes: int(60,1440)
-
-ingress: true
-ingress_port: 8099
-panel_icon: mdi:hockey-puck
+  additional_urls:
+    - str
+  teams:
+    - str
