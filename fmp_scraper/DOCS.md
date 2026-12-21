@@ -1,23 +1,30 @@
-# FMP Scraper 0.2.4
+# SynCal local (FMP Scraper) 0.3.0
 
-Extracción local de calendarios públicos FMP mediante Chromium y Selenium. Al pulsar **Iniciar**, realiza una única ejecución, procesa las ligas configuradas, guarda el informe y termina. No hay temporizador, reintentos, ni servidor web. Mantén desactivados el arranque automático y watchdog.
+La aplicación funciona íntegramente en Home Assistant OS. Chromium se abre solo durante una extracción y se cierra al terminar; el panel permanece disponible por Ingress. No requiere Vercel, MongoDB, MQTT ni un ordenador externo.
 
-## Configuración
+## Primer inicio
 
-- `url`: URL HTTPS de la liga oficial, con parámetro numérico `liga`.
-- `additional_urls`: lista de otras ligas a procesar en la misma ejecución.
-- `teams`: nombres oficiales exactos de los equipos a destacar en el informe y los registros. La extracción incluye igualmente todos los partidos de las ligas.
+1. Inicia la app y abre su interfaz web desde Home Assistant.
+2. En **Equipos**, pulsa **Actualizar catálogo FMP**. Se recorre la temporada actual mediante sus controles públicos; puede tardar varios minutos. Elige competición y equipo, ajusta el prefijo y guarda. La identidad usa temporada, liga e ID oficial, no solo el nombre. Si falla la carga, se conserva el catálogo anterior.
+3. En **Configuración → Google Calendar**, introduce el ID del calendario y carga localmente el JSON de una cuenta de servicio de Google con permiso de escritura en ese calendario. Nunca subas el JSON a GitHub.
+4. Si quieres Telegram, guarda el token del bot y el chat ID en su apartado. Las credenciales se guardan exclusivamente en la carpeta privada /data; la API del panel no las devuelve.
+5. Pulsa **Simular ahora**: consulta Calendar y muestra altas, cambios y posibles conflictos, sin escribir.
+6. Revisa el plan y confirma que no hay otro sincronizador activo sobre el mismo calendario. Solo después habilita escrituras si quieres altas/modificaciones reales. No existe una operación de borrado.
+7. Activa la programación y el intervalo que prefieras. Por defecto está desactivada; puedes seguir simulando manualmente. El panel permanece activo; no se mantiene Chromium abierto entre sincronizaciones.
 
-La antigua opción de intervalo ya no se usa.
+## Funciones
 
-## Resultado
+- Catálogo público navegable por temporada, competición y equipo con identificadores oficiales.
+- Calendario: resultados, eventos de día completo si falta hora, duración, aviso previo y color de pendiente.
+- Conciliación con marcas FMP existentes y clave de encuentro compatible con el sincronizador anterior. Los duplicados y las correspondencias dudosas bloquean escrituras. No se toca la ubicación si no está publicada.
+- Avisos independientes de suspensión/aplazamiento: se conservan en historial y, mientras su partido no esté identificado con certeza, bloquean la aplicación real. La simulación sigue disponible.
+- Intervalo desde 60 minutos, reintentos de lectura configurables (máximo cinco) y espera de cinco minutos como mínimo. No se reintenta un bloqueo ni una escritura incierta; tras una escritura fallida se desactiva programación y escritura.
+- Telegram: cambios realmente aplicados (antes/después), errores o todos los estados según configuración.
+- Historial de 100 ejecuciones, registro intermedio, recuentos, cambios previstos/aplicados y próxima sincronización.
+- El panel intenta leer las variables CSS del tema activo de Home Assistant sin cambiarlo; si el aislamiento de Ingress lo impide, utiliza el tema claro/oscuro del sistema.
 
-Los registros de la app muestran el identificador de ejecución, inicio y progreso por liga, apertura del navegador, navegación, espera, validación, recuentos, cierre del navegador y guardado. La última traza es `FIN_DIAGNOSTICO` con estado, duración, ligas y partidos. Los partidos de equipos seguidos tienen trazas `PARTIDO`.
+## Seguridad y pruebas
 
-El archivo persistente `fmp-result.json` está en la carpeta de configuración propia de la app (montada como `/config` dentro del contenedor). Puede consultarse aun con la app detenida mediante una herramienta de acceso a esa carpeta. La copia privada y el contenido bruto de cada liga se guardan en `/data/diagnostics/<run_id>/`.
+Ingress acepta únicamente conexiones del proxy de Home Assistant y las mutaciones requieren un token CSRF. Configuración, historial y secretos no se publican en GitHub. La exportación de partidos se guarda en la carpeta de configuración de la app; no contiene credenciales.
 
-No se exportan descansos como partidos reales. Las fechas u horas ausentes y resultados no publicados se mantienen nulos. Los identificadores oficiales no disponibles se dejan vacíos. Un error o bloqueo detiene la extracción sin reintentar; el resultado parcial queda marcado como error. Esta versión no escribe en SynCal ni en Google Calendar.
-
-La estructura del calendario se contrastó con datos reales de la liga 4826. Se requiere comprobación en HAOS de la navegación y de otras ligas.
-
-Los avisos de suspensión, aplazamiento o cancelación publicados como filas independientes se conservan en `notices` y se registran como `AVISO`. Se indica la jornada y la posición en el grupo; no se atribuyen automáticamente a un partido hasta confirmar la asociación. No se inventan marcadores.
+No se habilitan escrituras ni programación por defecto. Se requiere validación real en la Raspberry Pi del catálogo, tema, lectura de Calendar y Telegram antes de poner en producción. La versión anterior utilizaba nombres de equipo globales: selecciona nuevamente los equipos desde el catálogo oficial para evitar migraciones ambiguas.
