@@ -1,4 +1,4 @@
-# SynCal local (FMP Scraper) 0.3.2
+# SynCal local (FMP Scraper) 0.3.3
 
 La aplicación funciona íntegramente en Home Assistant OS. Chromium se abre solo durante una extracción y se cierra al terminar; el panel permanece disponible por Ingress. No requiere Vercel, MongoDB, MQTT ni un ordenador externo.
 
@@ -17,7 +17,7 @@ La aplicación funciona íntegramente en Home Assistant OS. Chromium se abre sol
 - Catálogo público navegable por temporada, competición y equipo con identificadores oficiales.
 - Calendario: resultados, eventos de día completo si falta hora, duración, aviso previo y color de pendiente.
 - Conciliación con marcas FMP existentes y clave de encuentro compatible con el sincronizador anterior. Los duplicados y las correspondencias dudosas bloquean escrituras. No se toca la ubicación si no está publicada.
-- Avisos independientes de suspensión/aplazamiento: se conservan en historial y, mientras su partido no esté identificado con certeza, bloquean la aplicación real. La simulación sigue disponible.
+- Avisos independientes de suspensión/aplazamiento: se conservan en historial y, si el DOM publica un ID oficial de partido asociado al aviso y coincide de forma inequívoca, solo ese encuentro queda en revisión. Si no, se protegen los partidos seguidos de su liga, fase y jornada. Las demás altas y modificaciones seguras pueden aplicarse; los conflictos de identidad siguen bloqueando todo el plan. El historial y Telegram indican los partidos retenidos. La simulación sigue disponible.
 - Intervalo desde 60 minutos, reintentos de lectura configurables (máximo cinco) y espera de cinco minutos como mínimo. No se reintenta un bloqueo ni una escritura incierta; tras una escritura fallida se desactiva programación y escritura.
 - Telegram: cambios realmente aplicados (antes/después), errores o todos los estados según configuración.
 - Historial de 100 ejecuciones, registro intermedio, recuentos, cambios previstos/aplicados y próxima sincronización.
@@ -33,3 +33,4 @@ La carga del catálogo espera las opciones válidas del selector antes de leer l
 
 
 Al marcar un equipo, el prefijo se propone según su competición (por ejemplo, 🏒 Jun: o 🏒 2 Aut.:). Es editable y los prefijos guardados no se sobrescriben. El panel lista los equipos seguidos con liga y prefijo.
+
