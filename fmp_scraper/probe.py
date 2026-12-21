@@ -22,14 +22,14 @@ def save_json(path, value):
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
     tmp.replace(path)
 
-def parse_calendar(tables, body, league_id, notices=None, team_labels=()):
+def parse_calendar(tables, body, league_id, notices=None, team_labels=(), row_meta=None):
     """Validate visible table rows against the full rendered text; never guess missing values."""
     lines = [normalize(line) for line in body.splitlines() if line.strip()]
     matches, groups = [], []
     extracted_notices = []
     cursor = 0
     team_labels = {normalize(x) for x in team_labels}
-    for table in tables:
+    for table_index,table in enumerate(tables):
         rows = [[normalize(c) for c in row] for row in table]
         if not any(len(r) == 1 and ROUND.fullmatch(r[0]) for r in rows):
             continue
@@ -40,7 +40,7 @@ def parse_calendar(tables, body, league_id, notices=None, team_labels=()):
         group_notices = []
         round_no = 0
         rounds = []
-        for row in rows:
+        for row_index,row in enumerate(rows):
             if len(row) == 1 and (m := ROUND.fullmatch(row[0])):
                 round_no = int(m[1])
                 rounds.append(round_no)
@@ -50,9 +50,14 @@ def parse_calendar(tables, body, league_id, notices=None, team_labels=()):
                 visible.append(row[0])
                 # Keep the official notice independently, with its source position.
                 # Do not infer the affected fixture from adjacency alone.
-                group_notices.append({'league_id': league_id, 'round': round_no,
-                                      'text': row[0],
-                                      'after_match_in_group': len(pending)})
+                notice={'league_id': league_id, 'round': round_no,'text': row[0],
+                        'after_match_in_group': len(pending)}
+                if row_meta is not None:
+                    metadata=row_meta[table_index][row_index]
+                    ids={str(i) for i in metadata.get('ids',[]) if i and str(i).isdigit()}
+                    if len(ids)==1:
+                        notice['official_match_id']=ids.pop()
+                group_notices.append(notice)
                 continue
             if len(row) != 12 or not round_no or not DATE.fullmatch(row[0]) or not row[4] or not row[6]:
                 raise ValueError(f'Fila de calendario desconocida: {row!r}')
@@ -281,6 +286,14 @@ def browse(url, profile, out):
               .map(r=>Array.from(r.cells).map(c=>c.getClientRects().length ? c.innerText.trim() : '')))}
         """)
         snap["text"] = body
+        snap["row_meta"] = driver.execute_script("""
+          return Array.from(document.querySelectorAll('table'))
+            .filter(t=>t.getClientRects().length && getComputedStyle(t).visibility!=='hidden')
+            .map(t=>Array.from(t.rows).filter(r=>r.getClientRects().length)
+              .map(r=>({ids:[r.getAttribute('data-match-id'),
+                ...Array.from(r.querySelectorAll('[data-match-id]')).filter(e=>e.getClientRects().length)
+                .map(e=>e.getAttribute('data-match-id'))]})))
+        """)
         snap["teams"] = driver.execute_script("""
           return Array.from(document.querySelectorAll('.sidgad-team-selector-item'))
           .filter(e=>e.getClientRects().length).map(e=>({id:e.getAttribute('data-team-id'),
@@ -340,7 +353,7 @@ def browse(url, profile, out):
         if parse_qs(urlparse(driver.current_url).query).get('liga') != [league_id]:
             raise RuntimeError('La página final no corresponde a la liga solicitada')
         notices=[]
-        matches=parse_calendar(snap['tables'],snap['text'],league_id,notices,[t['label'] for t in snap['teams']])
+        matches=parse_calendar(snap['tables'],snap['text'],league_id,notices,[t['label'] for t in snap['teams']],snap['row_meta'])
         attach_ids(matches,snap)
         report['teams']=snap['teams']
         season=re.search(r'\b20\d{2}/20\d{2}\b',snap['text'].split('ROUND',1)[0].split('JORNADA',1)[0])
@@ -368,3 +381,4 @@ def browse(url, profile, out):
 
 if __name__=='__main__':
     sys.exit(discover(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4] if len(sys.argv)>4 else '') if sys.argv[1]=='catalog' else browse(sys.argv[1],Path(sys.argv[2]),Path(sys.argv[3])))
+
