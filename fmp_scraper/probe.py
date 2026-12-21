@@ -164,16 +164,47 @@ def discover(profile, out, season_id=''):
         driver.get('https://www.hockeypatines.fmp.es/')
         wait=WebDriverWait(driver,35)
         selector='#sidgad-season-selector'
-        element=wait.until(lambda d: next(iter(visible(d,selector)),False))
-        select=Select(element)
-        report['seasons']=[{'id':o.get_attribute('value'),'label':o.text.strip()} for o in select.options
-                           if (o.get_attribute('value') or '').isdigit()]
+        def season_options(d):
+            elements=visible(d,selector)
+            if not elements:
+                return False
+            select=Select(elements[0])
+            entries=[{'id':o.get_attribute('value'),'label':normalize(o.text)}
+                     for o in select.options
+                     if (o.get_attribute('value') or '').isdigit()
+                     and re.fullmatch(r'20\d{2}/20\d{2}',normalize(o.text))]
+            return (select,entries) if entries else False
+        trace('Esperando opciones de temporada')
+        select,entries=wait.until(season_options)
+        # Allow asynchronous population and selection to finish; re-read the DOM.
+        time.sleep(2)
+        select,entries=wait.until(season_options)
+        report['seasons']=entries
+        selected=[o.get_attribute('value') for o in select.all_selected_options]
+        known={e['id']:e['label'] for e in entries}
+        if len(known)!=len(entries):
+            raise ValueError('Opciones de temporada duplicadas')
         if season_id:
-            select.select_by_value(season_id)
-        sid=select.first_selected_option.get_attribute('value')
-        label=select.first_selected_option.text.strip()
-        if not sid.isdigit() or not re.fullmatch(r'20\d{2}/20\d{2}',label):
-            raise ValueError('Temporada no verificable')
+            if season_id not in known:
+                raise ValueError('Temporada solicitada no disponible')
+            sid=season_id
+        elif len(selected)==1 and selected[0] in known:
+            sid=selected[0]
+        else:
+            # When the page has no selection, explicitly choose the newest published option.
+            sid=max(entries,key=lambda e:e['label'])['id']
+            trace('Sin temporada seleccionada; eligiendo '+known[sid])
+        if selected!=[sid]:
+            select.select_by_value(sid)
+        def selection_ready(d):
+            result=season_options(d)
+            if not result:
+                return False
+            chosen=[o.get_attribute('value') for o in result[0].all_selected_options]
+            return chosen==[sid]
+        wait.until(selection_ready)
+        label=known[sid]
+        trace('Temporada '+label+' (ID '+sid+')')
         report['season']={'id':sid,'label':label}
         css='#sidgad-contenedor-ligas .sidgad-liga-card'
         def cards(d):
