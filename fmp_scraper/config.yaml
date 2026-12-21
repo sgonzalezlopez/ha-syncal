@@ -1,5 +1,5 @@
 name: FMP Scraper
-version: '0.3.0'
+version: '0.3.1'
 slug: fmp_scraper
 description: SynCal local con calendario FMP, Google Calendar y Telegram
 arch:
